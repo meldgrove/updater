@@ -16,7 +16,7 @@ app (admins): update button, Updates settings ─► updater API on the Compose 
 ```
 
 The updater needs no access to Docker: only to the registry, GitHub (release
-notes), Sigstore's TUF repository ([Signatures](#signatures)), and the deploy
+notes, commit and ancestry checks), Sigstore's TUF repository ([Signatures](#signatures)), and the deploy
 link or its volume. It is one Go program and runs as `nobody`.
 
 ## Automatic updates
@@ -40,6 +40,43 @@ minor version below 1.0.0 (0.3 → 0.4), the next major version from 1.0.0
 new series is shown in the app as needing upgrade steps and never installs on
 its own: take its steps, then install it from the app (or with
 `docker compose exec updater updater install 0.4.0`).
+
+## One-time builds
+
+Admins can confirm a single experimental **Unstable** release or a
+development build of **main**. Both may contain untested features. Review
+the changes, upgrade steps and recovery instructions before installing.
+The one-time choice leaves the automatic update setting unchanged.
+
+- Unstable requires a published GitHub prerelease tagged `vX.Y.Z-rc.N`.
+  The tag must resolve to the commit in the image.
+- Main requires an image tagged `X.Y.Z-main.N` built for the current
+  `main` commit. If CI has not yet produced a signed image for that commit,
+  the updater offers no main build. Old `X.Y.Z-preview.N` builds are
+  recognised as installed builds of main only.
+- Each build must be newer than the installed version. Its digest must
+  have a valid attestation from Meldgrove's release workflow for the
+  app's repository. The signed version, source, full revision and creation
+  time must match the expected image metadata. The updater repeats the
+  lookup at confirmation. `--unsigned` cannot bypass these checks.
+
+These choices require a server with `VERSION_VARIABLE` and the current
+[host setup](#debian-and-similar-systems). Update the running updater and
+run the setup again to enable them. A platform deploy link cannot pin these
+builds. The server pulls by digest and stores `VERSION@sha256:DIGEST` in
+the app's version variable in `.env`. Compose keeps the approved digest
+even if someone moves the version tag. A failed start restores the previous
+value, including its digest.
+
+To resume automatic updates after a development build, a newer Stable
+release in the same series must include the installed changes. The updater
+checks the installed digest, the signed release image, its GitHub tag
+and whether both commits match or GitHub confirms the installed commit
+is an ancestor of the release. The normal cooldown and window apply.
+Unknown compatibility leaves the build pinned. When migrating a legacy
+Preview, record the exact installed version and digest before changing the
+deployment and pin both in the version variable. A floating tag alone
+cannot identify the installed changes.
 
 ## Modes
 
@@ -81,7 +118,7 @@ and `DEPLOY_HOOK_TOKEN` ([Coolify](#coolify)).
 
 | Setting | Meaning |
 | --- | --- |
-| `IMAGE` | The image and tag the app runs, as in its `image:` line. |
+| `IMAGE` | The image reference the app runs, as in its `image:` line. A one-time build includes its version and full digest. |
 | `VERSION_VARIABLE` | The variable in `.env` that holds the app's version. On a server, the host setup writes each version it installs there. Without it, only a platform deploy link can install updates. |
 | `DEPLOY_HOOK_URL` | The platform's deploy link. Empty: the server installs, if its host setup watches `/trigger`; otherwise nothing installs. |
 | `DEPLOY_HOOK_TOKEN` | Bearer token for the deploy link, if the platform needs one. |
@@ -334,7 +371,7 @@ the check, run in the app's folder
 docker compose exec updater updater install --unsigned 0.2.5
 ```
 
-It counts for that version, once. The API cannot do this, also not without
+It counts for that Stable version, once. One-time builds and the return to Stable always require signatures. The API cannot do this, also not without
 `API_TOKEN`: only a shell on the server can. When the check wrongly refuses
 every version (a fault of the updater), update the updater itself; the
 server pulls the updater's image only during an installation, so an
@@ -397,7 +434,27 @@ not.
 | `POST /v1/channel` `{"channel": "stable"}` | `200` Status for Stable, `409` for Preview |
 | `GET /healthz` | `200 ok` |
 
-Errors are `{"error": "<sentence for admins>"}`. The Status:
+For a one-time build, show the selected version, revision and warning,
+ask for confirmation, then send all three values from that exact offer.
+An older client sending just the version cannot install it. A changed
+or unverifiable build returns `409`. Fetch a fresh status and confirm
+the new selection. An example `POST /v1/install` request follows.
+
+```json
+{
+  "source": "main",
+  "version": "0.2.1-main.8",
+  "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+For a release candidate use `"source": "unstable"`, its `X.Y.Z-rc.N`
+version and its digest. The server command is
+`docker compose exec updater updater install --source main VERSION DIGEST`
+or the same command with `unstable`.
+
+Errors use `{"error": "<sentence for admins>"}`. The status includes the
+following fields even when a server cannot install one-time builds.
 
 ```ts
 type Status = {
@@ -406,7 +463,13 @@ type Status = {
   channel: "stable";
   channelLocked: string;                  // why the channel cannot be changed here
   installed: string | null;               // e.g. "0.2.0", "0.2.1-preview.3"
-  available: Update | null;               // the update this installation gets
+  installedSource: "stable" | "unstable" | "main" | null;
+  canInstallAttention: boolean;          // this host can install an exact Stable release in a new series
+  manualSources: boolean;                // this host can pin one-time builds
+  automaticBlocked: string | null;       // why a safety check paused updates
+  main: Build | null;                    // null when no build can be verified
+  unstable: Build | null;
+  available: Update | null;              // Stable only
   attention: Update | null;               // Stable: a new series, needs upgrade steps
   installing: { version: string; startedAt: string; manual: boolean;
                 stage: "requested" | "pulling" | "backing-up" | "starting" | "rolling-back" | "deploying" } | null;
@@ -425,13 +488,22 @@ type Status = {
 
 type Update = {
   version: string;                        // exact version tag
-  preview: boolean;
+  preview: boolean;                      // true on main and unstable only
   publishedAt: string | null;
-  url: string | null;                     // release notes
+  url: string | null;                     // release notes or changes
   notes: string[];                        // change titles, newest first, at most 15
   changes: number;
   installsAt: string | null;              // automatic install; null: not automatically
   failed: string | null;                  // why installing it failed before
+};
+
+type Build = Update & {
+  source: "main" | "unstable";
+  digest: string;                        // sha256 and 64 hex digits
+  revision: string;                      // 40 hex digits
+  publishedAt: string;                   // main build time, or prerelease date
+  preview: true;
+  installsAt: null;
 };
 ```
 

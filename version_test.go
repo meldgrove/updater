@@ -15,12 +15,12 @@ func mustVersion(t *testing.T, text string) Version {
 }
 
 func TestParseVersion(t *testing.T) {
-	for _, text := range []string{"0.2.0", "1.10.3", "0.2.1-preview.3", "10.0.0-preview.12"} {
+	for _, text := range []string{"0.2.0", "1.10.3", "0.2.1-preview.3", "10.0.0-preview.12", "1.2.3-rc.1", "1.2.3-main.9"} {
 		if _, ok := ParseVersion(text); !ok {
 			t.Errorf("%q should parse", text)
 		}
 	}
-	for _, text := range []string{"latest", "0.2", "1", "v1.2.3", "1.2.3-rc.1", "1.2.3-preview.0", "01.2.3", "1.2.3-preview", "1.2.3+build", ""} {
+	for _, text := range []string{"latest", "0.2", "1", "v1.2.3", "1.2.3-rc.01", "1.2.3-main.0", "1.2.3-main.1-rc.1", "1.2.3-preview.0", "01.2.3", "1.2.3-preview", "1.2.3+build", ""} {
 		if _, ok := ParseVersion(text); ok {
 			t.Errorf("%q should not parse", text)
 		}
@@ -28,7 +28,7 @@ func TestParseVersion(t *testing.T) {
 }
 
 func TestCompareOrdersPreviewsBeforeTheirRelease(t *testing.T) {
-	ordered := []string{"0.2.0", "0.2.1-preview.1", "0.2.1-preview.2", "0.2.1-preview.10", "0.2.1", "0.3.0-preview.1", "0.3.0", "0.10.0", "1.0.0"}
+	ordered := []string{"0.2.0", "0.2.1-preview.1", "0.2.1-preview.2", "0.2.1-preview.10", "0.2.1-main.11", "0.2.1-rc.1", "0.2.1-rc.10", "0.2.1", "0.3.0-preview.1", "0.3.0", "0.10.0", "1.0.0"}
 	for i := 0; i < len(ordered); i++ {
 		for j := 0; j < len(ordered); j++ {
 			got := mustVersion(t, ordered[i]).Compare(mustVersion(t, ordered[j]))

@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// GitHub reads release notes and the changes of previews. Everything here is
-// optional: without an answer, the app shows the version and no notes.
+// GitHub reads optional release notes. A one-time build and the return
+// to Stable also require fresh confirmation of the relevant commit.
 type GitHub struct {
 	api    string
 	token  string
@@ -113,7 +113,7 @@ func (g *GitHub) Release(ctx context.Context, repo, version string) (*Release, e
 }
 
 // Changes reads the pull request titles merged between two commits or tags,
-// newest first, for a preview.
+// newest first, for a build of main.
 func (g *GitHub) Changes(ctx context.Context, repo, base, head string) ([]string, error) {
 	value, err := g.remember("compare "+repo+" "+base+" "+head, func() (any, error) {
 		var answer struct {
