@@ -277,7 +277,7 @@ attestation of the release workflow, every version after it must carry one
 for the same repository; `signature` in the Status is `"required"`, and the
 updater keeps that in its volume, so an attestation removed later does not
 switch the check off. When the installed image carries none (an app whose
-repository is private, such as CRM; an own build; releases signed before
+repository is private; an own build; releases signed before
 the shared release workflow), nothing is checked, and `signature` is
 `"not-signed"`.
 
@@ -512,4 +512,5 @@ next deploy.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+Licensed under the [GNU Affero General Public License, version 3 only](LICENSE)
+(`AGPL-3.0-only`).
