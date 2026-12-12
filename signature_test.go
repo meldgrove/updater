@@ -446,7 +446,7 @@ func TestAPlatformChecksTheImageOfTheTag(t *testing.T) {
 		t.Fatalf("deployments = %d, status %+v", calls, h.status())
 	}
 	// An own build under the tag: no deployment.
-	h.registry.recorded["latest"] = indexOf("0.2.5")
+	h.registry.record("latest", indexOf("0.2.5"))
 	h.cycle()
 	if s := h.status(); calls != 1 || s.Error == nil || !strings.Contains(*s.Error, "carries no signature") {
 		t.Fatalf("deployments = %d, error %v", calls, s.Error)

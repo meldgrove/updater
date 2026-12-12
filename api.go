@@ -86,14 +86,13 @@ func publicUpdate(o *offer) *Update {
 // Status describes the updater for the app.
 func (e *Engine) Status() Status {
 	mode := e.mode()
-	locked := e.channelLocked()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := Status{
 		Updater:       orDefault(e.cfg.Version, "development"),
 		Mode:          mode,
-		Channel:       e.state.Channel,
-		ChannelLocked: optional(locked),
+		Channel:       "stable",
+		ChannelLocked: optional(stableOnly),
 		Available:     publicUpdate(e.available),
 		Attention:     publicUpdate(e.attention),
 		Checking:      e.checking,
@@ -104,13 +103,6 @@ func (e *Engine) Status() Status {
 		APIToken:      e.cfg.APIToken != "",
 		Signature:     optional(e.signature),
 	}
-	if locked != "" {
-		s.Channel = "stable"
-		if v, ok := ParseVersion(e.cfg.Tag); e.cfg.Tag == "preview" || (ok && v.IsPreview()) {
-			s.Channel = "preview"
-		}
-	}
-	// The cooldown of stable releases; previews install without one.
 	s.Cooldown = optional(e.cfg.CooldownText)
 	if e.cfg.Window != nil {
 		s.Window = &e.cfg.Window.Text
@@ -203,27 +195,15 @@ func (e *Engine) Handler(ctx context.Context) http.Handler {
 		if !readJSON(w, r, &body) {
 			return
 		}
-		if body.Channel != "stable" && body.Channel != "preview" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The channel is stable or preview."})
-			return
-		}
-		if locked := e.channelLocked(); locked != "" {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": locked})
+		if body.Channel != "stable" {
+			status := http.StatusBadRequest
+			if body.Channel == "preview" {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]string{"error": stableOnly})
 			return
 		}
 		_, accepted, _ := do(e, r.Context(), 30*time.Second, func(ctx context.Context) bool {
-			e.mu.Lock()
-			changed := e.state.Channel != body.Channel
-			e.state.Channel = body.Channel
-			if changed {
-				// Offers of the other channel are gone, even if the check fails.
-				e.available, e.attention = nil, nil
-			}
-			e.save()
-			e.mu.Unlock()
-			if changed {
-				e.logf("Channel: %s.", body.Channel)
-			}
 			e.check(ctx)
 			return true
 		})

@@ -82,6 +82,12 @@ func Newest(versions []Version) (Version, bool) {
 	return best, found
 }
 
+// Only explicit release aliases can be followed. A development alias might
+// point at a final release today and at an untested build tomorrow.
+var stableTagPattern = regexp.MustCompile(`^(?:latest|(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){0,2})$`)
+
+func stableTag(tag string) bool { return stableTagPattern.MatchString(tag) }
+
 // reachedBy tells whether an image tag of one to three numbers (0.3, 1,
 // 1.2.3) follows a release: 0.3 reaches 0.3.7 but not 0.4.0. Tags that are
 // no number (latest) follow everything.
