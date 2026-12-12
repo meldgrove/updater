@@ -30,14 +30,15 @@ type State struct {
 
 // Install is an installation that runs.
 type Install struct {
-	ID        string    `json:"id"`
-	Version   string    `json:"version"`
-	Previous  string    `json:"previous,omitempty"`
-	StartedAt time.Time `json:"startedAt"`
-	Manual    bool      `json:"manual"`
-	Stage     string    `json:"stage"`
-	Legacy    bool      `json:"legacy,omitempty"`    // a host setup of updater 0.1 reports no result
-	Published bool      `json:"published,omitempty"` // the request is written
+	ID         string    `json:"id"`
+	Version    string    `json:"version"`
+	Previous   string    `json:"previous,omitempty"`
+	StartedAt  time.Time `json:"startedAt"`
+	Manual     bool      `json:"manual"`
+	Stage      string    `json:"stage"`
+	StableOnly bool      `json:"stableOnly,omitempty"` // requests created under the Stable-only policy
+	Legacy     bool      `json:"legacy,omitempty"`     // a host setup of updater 0.1 reports no result
+	Published  bool      `json:"published,omitempty"`  // the request is written
 }
 
 // Last is the outcome of the last installation.
@@ -105,6 +106,10 @@ func readFields(path string) (map[string]string, bool) {
 		return nil, false
 	}
 	defer file.Close()
+	return parseFields(file), true
+}
+
+func parseFields(file io.Reader) map[string]string {
 	fields := map[string]string{}
 	scanner := bufio.NewScanner(io.LimitReader(file, 16<<10))
 	for scanner.Scan() {
@@ -113,10 +118,18 @@ func readFields(path string) (map[string]string, bool) {
 			fields[strings.TrimSpace(key)] = strings.TrimSpace(value)
 		}
 	}
-	return fields, true
+	return fields
 }
 
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// A pending request from an older updater may have skipped the release
+// cooldown and window. Recheck them unless a person chose a release.
+func (s State) pendingAllowed() bool {
+	i := s.Install
+	v, ok := ParseVersion(i.Version)
+	return !i.Legacy && ok && !v.IsPreview() && (i.Manual || i.StableOnly && s.Channel == "stable")
 }

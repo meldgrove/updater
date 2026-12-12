@@ -1,18 +1,13 @@
 # Meldgrove Updater
 
-Automatic updates for self-hosted Meldgrove apps such as
-[Logbook](https://github.com/meldgrove/logbook),
-[Reimbursements](https://github.com/meldgrove/reimbursements) and
-[Library](https://github.com/meldgrove/library). The updater runs as one more
-service in the app's `compose.yaml`. Once an hour it asks the image registry
-for new releases (or, on the Preview channel, previews) and installs them: on
-a Linux server, such as a VPS with Debian or Ubuntu, through a systemd unit
-that the server runs; on a platform such as Coolify, through its deploy link.
-The app shows its state to its admins and lets them check, install and choose
-the channel, through a small API of the updater.
+The updater runs as a service in a self-hosted Meldgrove app's
+`compose.yaml`. Once an hour it checks the registry for Stable releases.
+On a Linux server a systemd unit handles the deployment. On a platform
+such as Coolify the updater calls the deploy link. The app's admins can
+check for releases and install them through the updater's API.
 
 ```text
-release ─► ghcr.io/meldgrove/app:0.2.1          preview ─► ghcr.io/meldgrove/app:0.2.2-preview.3
+release ─► ghcr.io/meldgrove/app:0.2.1
 updater: hourly, which versions are newer? ─► cooldown over, window open?
   ─► Server:  request in the volume /trigger ─► systemd unit: 0.2.1 into .env, pull,
               docker compose up --wait, back to the version before if it is not healthy
@@ -24,18 +19,20 @@ The updater needs no access to Docker: only to the registry, GitHub (release
 notes), Sigstore's TUF repository ([Signatures](#signatures)), and the deploy
 link or its volume. It is one Go program and runs as `nobody`.
 
-## Channels
+## Automatic updates
 
-| Channel | Installs automatically |
-| --- | --- |
-| **Stable** (default) | Each release of the installed series, once it has been out for the cooldown (apps default to 3 days). |
-| **Preview** | Each preview and release, within the hour, without cooldown. |
+Only final Stable releases (`X.Y.Z`) in the installed series install
+automatically. The cooldown (apps default to three days) and update
+window still apply. The updater skips unknown versions and development
+tags. An older host that can only follow a tag shows updates but cannot
+install them. Set `VERSION_VARIABLE` and run the current host setup again.
 
-A preview is every commit on `main` that passed CI, published as
-`X.Y.Z-preview.N`: N commits past the release before X.Y.Z. Previews bring new
-features first, and now and then a new bug. Switching back to Stable installs
-nothing and never goes back to an older version: the app keeps the preview
-until a release is newer.
+On upgrade, saved Preview settings become Stable. The updater cancels
+unclaimed automatic requests from older versions and checks again. It
+keeps tracking jobs that the host has already taken. Existing previews
+stay installed. Automatic updates pause on those builds. A deployment
+that follows `:preview` needs a switch to an appropriate Stable version
+in the deployment settings.
 
 Meldgrove apps start a new series when a release needs manual steps: the next
 minor version below 1.0.0 (0.3 → 0.4), the next major version from 1.0.0
@@ -44,14 +41,11 @@ new series is shown in the app as needing upgrade steps and never installs on
 its own: take its steps, then install it from the app (or with
 `docker compose exec updater updater install 0.4.0`).
 
-Admins choose the channel in the app's admin settings, or on the server:
-`docker compose exec updater updater channel preview`.
-
 ## Modes
 
 | Mode | When | Who picks the version |
 | --- | --- | --- |
-| Server (`host`) | the [host setup](#debian-and-similar-systems) watches the volume, and `VERSION_VARIABLE` is set | the updater, by channel; the server writes it to `.env` |
+| Server (`host`) | the [host setup](#debian-and-similar-systems) watches the volume, and `VERSION_VARIABLE` is set | the updater chooses a release and the server writes it to `.env` |
 | Platform | `DEPLOY_HOOK_URL` is set ([Coolify](#coolify)) | the image tag set on the platform |
 | Off | neither | nothing installs; the app still shows new releases |
 
@@ -88,7 +82,7 @@ and `DEPLOY_HOOK_TOKEN` ([Coolify](#coolify)).
 | Setting | Meaning |
 | --- | --- |
 | `IMAGE` | The image and tag the app runs, as in its `image:` line. |
-| `VERSION_VARIABLE` | The variable in `.env` that holds the app's version. On a server, the host setup writes each version it installs there. Without it, the updater follows the image tag, and the channel cannot be chosen in the app. |
+| `VERSION_VARIABLE` | The variable in `.env` that holds the app's version. On a server, the host setup writes each version it installs there. Without it, only a platform deploy link can install updates. |
 | `DEPLOY_HOOK_URL` | The platform's deploy link. Empty: the server installs, if its host setup watches `/trigger`; otherwise nothing installs. |
 | `DEPLOY_HOOK_TOKEN` | Bearer token for the deploy link, if the platform needs one. |
 | `COOLDOWN` | A Stable release installs once it has been out this long (from its GitHub release date, or from when the updater first saw it): `3d`, `12h`, `30m`, or seconds. Default `0`. |
@@ -201,9 +195,9 @@ To restore a dump, as root in the app's folder:
    otherwise set the version variable in `.env` back to it first, or the
    newer version migrates the database again.
 
-**From updater 0.1:** a host setup of 0.1 keeps working (the updater follows
-the image tag), and the app says that the channel needs the new setup. To get
-it: update the app's folder to a release with updater 0.2 (`git pull`), run
+**From updater 0.1:** the old host setup can no longer install updates.
+Update the app's folder to a release with version pinning, set
+`VERSION_VARIABLE` in the updater service, run
 `docker compose up -d`, and run the three lines above again.
 
 ### Coolify
@@ -212,9 +206,9 @@ Meldgrove apps are made for a server; on Coolify they run from their
 `compose.coolify.yaml`, which adds `DEPLOY_HOOK_URL` and `DEPLOY_HOOK_TOKEN`
 (from `UPDATE_DEPLOY_HOOK_URL` and `UPDATE_DEPLOY_HOOK_TOKEN`) to the
 `updater` service. Coolify pulls the images whenever it deploys. The image
-tag set there decides which updates install: a series such as `0.3` (Stable
-without upgrade steps), `latest` (every release), or `preview` (every
-preview).
+tag should follow a series such as `0.3`. With `latest` the updater still
+skips releases in a new series, but a separate platform deployment can
+pull them. Disable other automatic redeployments to keep one update policy.
 
 1. Under Settings > Advanced, turn on API Access if it is off.
 2. Under Keys & Tokens > API Tokens, create a token with only the `deploy`
@@ -321,12 +315,10 @@ docker compose run --rm -T --pull always updater host-setup > updater-setup.sh
 sh updater-setup.sh
 ```
 
-Deploy scripts of older host setups ignore the digest and pull the tag. On
-a platform such as Coolify, and with a host setup that follows the tag
-(updater 0.1, or no `VERSION_VARIABLE`), the platform or server pulls the
-tag itself: the updater checks the image the tag points to right before it
-calls the deploy link or asks the server, and the tag could still move in
-between.
+Older version-pinning scripts ignore the digest and pull the exact version
+tag. Refresh the host setup to enable digest checks. A platform such as
+Coolify pulls its own tag. The updater checks the image just before calling
+the deploy link, but the tag can still move before the platform pulls it.
 
 **What it protects against:** an image tag overwritten or added on GHCR
 outside the release workflow, for example with a leaked token that may
@@ -371,16 +363,15 @@ A fork that publishes its own images can use the updater unchanged:
 - `IMAGE` points at its registry, such as `ghcr.io/example/app:${APP_VERSION}`
   (HTTPS; plain HTTP only on `localhost`). `REGISTRY_USERNAME` and
   `REGISTRY_PASSWORD` sign in to a private registry.
-- Versions are image tags `X.Y.Z`, and `X.Y.Z-preview.N` for previews. Other
-  tags are no versions; `IMAGE` may follow one, such as `0.3` or `latest`.
+- Stable releases use image tags `X.Y.Z` and matching OCI version metadata.
+  `IMAGE` may follow a series such as `0.3` or `latest`.
 - The image's OCI annotations (on the image index, or as labels of the
   image) describe a version: `org.opencontainers.image.version` (the version
   behind a tag such as `0.3` or `latest`), `.revision` (the commit),
   `.created` (the date the app shows, unless a GitHub Release has one) and
   `.source` (the repository).
 - When `.source` is a GitHub repository, the release notes are its GitHub
-  Release `vX.Y.Z`, and a preview lists the changes since the installed
-  version. `SOURCE` names another repository; `GITHUB_TOKEN` reads a private
+  Release `vX.Y.Z`. `SOURCE` names another repository; `GITHUB_TOKEN` reads a private
   one.
 - Its images carry no signature of Meldgrove's release workflow, so the
   updater checks none ([Signatures](#signatures)).
@@ -403,7 +394,7 @@ not.
 | `GET /v1/status` | `200` Status (no network calls) |
 | `POST /v1/check` | checks now (up to 30 s), then `200` Status |
 | `POST /v1/install` `{"version": "0.2.1"}` | `202` Status (within 8 s, also while a deploy link still answers); `409` when the version is not offered, an installation runs, or nothing can install |
-| `POST /v1/channel` `{"channel": "stable"}` | saves and checks, then `200` Status; `409` when the platform's tag decides |
+| `POST /v1/channel` `{"channel": "stable"}` | `200` Status for Stable, `409` for Preview |
 | `GET /healthz` | `200 ok` |
 
 Errors are `{"error": "<sentence for admins>"}`. The Status:
@@ -412,8 +403,8 @@ Errors are `{"error": "<sentence for admins>"}`. The Status:
 type Status = {
   updater: string;                        // e.g. "0.2.0"
   mode: "host" | "platform" | "off";
-  channel: "stable" | "preview";
-  channelLocked: string | null;           // why the channel cannot be changed here
+  channel: "stable";
+  channelLocked: string;                  // why the channel cannot be changed here
   installed: string | null;               // e.g. "0.2.0", "0.2.1-preview.3"
   available: Update | null;               // the update this installation gets
   attention: Update | null;               // Stable: a new series, needs upgrade steps
@@ -433,10 +424,10 @@ type Status = {
 };
 
 type Update = {
-  version: string;                        // "sha256:<12 hex>" for an image without version
+  version: string;                        // exact version tag
   preview: boolean;
   publishedAt: string | null;
-  url: string | null;                     // release notes, or the changes of a preview
+  url: string | null;                     // release notes
   notes: string[];                        // change titles, newest first, at most 15
   changes: number;
   installsAt: string | null;              // automatic install; null: not automatically
@@ -444,8 +435,8 @@ type Update = {
 };
 ```
 
-The updater keeps its state in its volume (`/trigger/state.json`), so the
-channel, a running installation and earlier failures survive the new
+The updater keeps its state in its volume (`/trigger/state.json`), so a
+running installation and earlier failures survive the new
 containers of each deployment.
 
 ## Check it
@@ -456,7 +447,7 @@ The updater's log says what it does:
 Updater 0.2.0 watches ghcr.io/meldgrove/logbook:0.2.3 every 3600s.
 A new release installs once it has been out for 3d.
 The host deploys: it watches /trigger.
-Versions are chosen by the channel set in the app, and the host writes them to LOGBOOK_VERSION.
+Only Stable releases install automatically. The host writes them to LOGBOOK_VERSION.
 Asking the host to install 0.2.4.
 0.2.4 is installed.
 ```
@@ -495,7 +486,7 @@ Asking the host to install 0.2.4.
 ```sh
 go test ./...            # unit tests (Go 1.27; or in docker run golang:1.27-alpine); signatures from testdata/
 test/run.sh              # end to end against a local registry (Docker)
-sudo test/host.sh        # the host setup with systemd: installs, rollbacks, channels
+sudo test/host.sh        # the host setup with systemd: installs, rollbacks, Stable policy
 ```
 
 ## Releases

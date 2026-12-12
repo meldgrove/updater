@@ -103,9 +103,7 @@ cat > "$deploy.new" << 'EOF'
 # what the updater of a Docker Compose project asks for. systemd starts it
 # when the updater leaves its request in the volume at /trigger.
 #
-#   deploy <project>           install the requested version (or, for a
-#                              request without version, the newest image of
-#                              the tag)
+#   deploy <project>           install the requested version
 #   deploy <project> updater   recreate only the updater container
 #
 # A version is installed by pulling the image, dumping the database, writing
@@ -227,18 +225,8 @@ fi
 field() { printf '%s\n' "$request" | sed -n "s/^$1=//p" | head -n 1; }
 
 if [ "$(field protocol)" != 2 ]; then
-  # A request without version (updater 0.1, or no VERSION_VARIABLE): the
-  # newest image of the tag.
-  if [ "$(printf '%s\n' "$request" | wc -l)" != 1 ] || ! printf '%s\n' "$request" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
-    echo "No valid request from the updater; nothing to install."
-    exit 0
-  fi
-  echo "Installing the newest image of $image."
-  docker pull --quiet "$image"
-  docker pull --quiet "$updater_image" || echo "Could not pull the updater's image; it keeps the one it has." >&2
-  pull_agent "$@"
-  compose "$@" up --detach --quiet-pull
-  exit
+  echo "No pinned version from the updater. Nothing to install."
+  exit 0
 fi
 
 id=$(field id)
@@ -276,7 +264,7 @@ last_error() {
   printf '%s' "$line"
 }
 
-if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?'; then
+if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
   finish failed "The updater asked for '$version', which is no version."
   exit 1
 fi
@@ -538,6 +526,11 @@ systemctl enable --now "$unit.path" > /dev/null 2>&1
 # A new updater container reads that the host watches it.
 "$deploy" "$project" updater
 
+if [ -z "$variable" ]; then
+  echo "Automatic updates of $project are off. Set VERSION_VARIABLE in the updater service and run the host setup again."
+  exit 0
+fi
+
 cat << EOF
 Automatic updates of $project are on.
 - The updater checks for new releases every hour; its log says what it does:
@@ -545,13 +538,9 @@ Automatic updates of $project are on.
 - Each installation: journalctl -u $unit.service
 - Switch them off: sudo sh $0 remove
 EOF
-if [ -z "$variable" ]; then
-  echo "- compose.yaml sets no VERSION_VARIABLE: the updater follows the image tag, and the app cannot choose the channel."
+echo "- The server writes each version it installs to $variable in .env."
+if docker compose config --services 2> /dev/null | grep -x backup-agent > /dev/null; then
+  echo "- Before each installation, the server dumps the database to /var/backups/meldgrove-updater/$project and keeps the two newest dumps. UPDATE_BACKUP=off in .env switches this off."
 else
-  echo "- The server writes each version it installs to $variable in .env."
-  if docker compose config --services 2> /dev/null | grep -x backup-agent > /dev/null; then
-    echo "- Before each installation, the server dumps the database to /var/backups/meldgrove-updater/$project and keeps the two newest dumps. UPDATE_BACKUP=off in .env switches this off."
-  else
-    echo "- compose.yaml has no backup-agent service, so the server dumps no database before an installation."
-  fi
+  echo "- compose.yaml has no backup-agent service, so the server dumps no database before an installation."
 fi
