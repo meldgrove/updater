@@ -292,7 +292,7 @@ func (e *Engine) signedBy(ctx context.Context) (string, error) {
 	// tag), or the image the followed tag pointed to when it was installed.
 	reference := e.state.InstalledDigest
 	if pinned {
-		reference = e.cfg.Tag
+		reference = orDefault(e.cfg.PinnedDigest, e.cfg.Tag)
 	}
 	e.mu.Unlock()
 	switch {

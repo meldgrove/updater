@@ -445,16 +445,16 @@ func TestManualInstallSkipsCooldownAndWindowAndTakesAttention(t *testing.T) {
 	if h.request() != nil {
 		t.Fatal("installed automatically")
 	}
-	if err := h.engine.manualInstall(context.Background(), "0.4.0"); err == nil || !strings.Contains(err.Error(), "not offered") {
+	if err := h.engine.manualInstall(context.Background(), selection{Version: "0.4.0"}); err == nil || !strings.Contains(err.Error(), "not offered") {
 		t.Fatalf("installing an unknown version: %v", err)
 	}
-	if err := h.engine.manualInstall(context.Background(), "0.3.0"); err != nil {
+	if err := h.engine.manualInstall(context.Background(), selection{Version: "0.3.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if v := h.request()["version"]; v != "0.3.0" {
 		t.Fatalf("request = %v", h.request())
 	}
-	if err := h.engine.manualInstall(context.Background(), "0.2.1"); err == nil || !strings.Contains(err.Error(), "is being installed") {
+	if err := h.engine.manualInstall(context.Background(), selection{Version: "0.2.1"}); err == nil || !strings.Contains(err.Error(), "is being installed") {
 		t.Fatalf("a second installation: %v", err)
 	}
 }
@@ -721,7 +721,7 @@ func TestAPIValidates(t *testing.T) {
 	}
 	var s map[string]any
 	json.Unmarshal(call(t, handler, "GET", "/v1/status", "").Body.Bytes(), &s)
-	for _, key := range []string{"updater", "mode", "channel", "channelLocked", "installed", "available", "attention", "installing", "last", "checking", "checkedAt", "error", "automatic", "cooldown", "window", "timezone", "apiToken"} {
+	for _, key := range []string{"updater", "mode", "channel", "channelLocked", "installed", "installedSource", "manualSources", "automaticBlocked", "main", "unstable", "available", "attention", "installing", "last", "checking", "checkedAt", "error", "automatic", "cooldown", "window", "timezone", "apiToken"} {
 		if _, ok := s[key]; !ok {
 			t.Errorf("status has no %s", key)
 		}

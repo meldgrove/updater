@@ -36,7 +36,9 @@ const usage = `Usage: updater [command]
   (none)            watch the image and install updates; serve the API
   check             print the digest the image tag points to now
   status            print the running updater's status
-  install VERSION   install an offered version now
+  install VERSION   install an offered Stable release now
+  install --source main|unstable VERSION DIGEST
+                    install one verified build by its exact digest
   install --unsigned VERSION
                     install it without checking its signature (only here,
                     never through the API)
@@ -49,7 +51,7 @@ const usage = `Usage: updater [command]
   version           print the updater's version
 The host setup's deploy script runs these in the container, so that it never
 writes into the volume itself:
-  host-watch PROJECT, host-unwatch, host-request,
+  host-watch PROJECT [manual], host-unwatch, host-request,
   host-report progress ID STAGE, host-report result ID VERSION RESULT [MESSAGE]`
 
 func main() {
@@ -78,6 +80,9 @@ func run(args []string) int {
 	case "status":
 		return client(http.MethodGet, "/v1/status", nil)
 	case "install":
+		if len(args) == 5 && args[1] == "--source" && (args[2] == "main" || args[2] == "unstable") {
+			return client(http.MethodPost, "/v1/install", selection{Version: args[3], Source: args[2], Digest: args[4]})
+		}
 		if len(args) == 3 && args[1] == "--unsigned" {
 			trigger := orDefault(os.Getenv("TRIGGER_DIR"), "/trigger")
 			if code := allowUnsigned(trigger, args[2]); code != 0 {
@@ -270,8 +275,11 @@ func hostCommand(trigger string, args []string) int {
 		}, text)
 	}
 	switch {
-	case args[0] == "host-watch" && len(args) == 2 && projectPattern.MatchString(args[1]):
+	case args[0] == "host-watch" && (len(args) == 2 || len(args) == 3 && args[2] == "manual") && projectPattern.MatchString(args[1]):
 		_ = os.Remove(path("deploy"))
+		if len(args) == 3 {
+			return write("watched", "protocol=2", "project="+args[1], "manual=1")
+		}
 		return write("watched", "protocol=2", "project="+args[1])
 	case args[0] == "host-unwatch" && len(args) == 1:
 		for _, name := range []string{"watched", "deploy", "progress", "result"} {
@@ -304,8 +312,7 @@ func hostCommand(trigger string, args []string) int {
 		if err != nil {
 			return 1
 		}
-		fields := parseFields(bytes.NewReader(data))
-		if i := state.Install; i == nil || !state.pendingAllowed() || fields["protocol"] != "2" || fields["id"] != i.ID || fields["version"] != i.Version {
+		if !state.canHandOver(data) {
 			return reject()
 		}
 		if err := os.Remove(path("deploy")); err != nil {
@@ -336,7 +343,7 @@ var projectPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 // without the check of its signature (README.md, "Signatures"). Only a
 // command in the container writes it; the API cannot.
 func allowUnsigned(trigger, version string) int {
-	if version == "" || strings.ContainsAny(version, "\r\n= ") {
+	if v, ok := ParseVersion(version); !ok || v.IsPrerelease() {
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}

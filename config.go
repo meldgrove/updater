@@ -12,11 +12,12 @@ import (
 
 // Config is the updater's environment (README.md, "Settings").
 type Config struct {
-	Image      string // IMAGE as given, e.g. ghcr.io/meldgrove/handbook:0.1.3
-	Registry   string // ghcr.io, registry-1.docker.io, localhost:5000
-	Repository string // meldgrove/handbook
-	Tag        string // 0.1.3, 0.1, latest, preview
-	Scheme     string // https, or http for a registry on localhost
+	Image        string // IMAGE as given, e.g. ghcr.io/meldgrove/handbook:0.1.3
+	Registry     string // ghcr.io, registry-1.docker.io, localhost:5000
+	Repository   string // meldgrove/handbook
+	Tag          string // 0.1.3, 0.1, latest, preview
+	PinnedDigest string // exact installed development image, from IMAGE
+	Scheme       string // https, or http for a registry on localhost
 
 	VersionVariable string
 	HookURL         string
@@ -116,12 +117,17 @@ func orDefault(value, fallback string) string {
 
 // parseImage splits IMAGE the way Docker reads it.
 func (c *Config) parseImage() error {
-	if strings.Contains(c.Image, "@") {
-		return errors.New("IMAGE names a digest, which never changes. Name a tag instead.")
+	image, digest, pinned := strings.Cut(c.Image, "@")
+	name, tag := image, "latest"
+	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
+		name, tag = image[:i], image[i+1:]
 	}
-	name, tag := c.Image, "latest"
-	if i := strings.LastIndex(c.Image, ":"); i > strings.LastIndex(c.Image, "/") {
-		name, tag = c.Image[:i], c.Image[i+1:]
+	if pinned {
+		v, ok := ParseVersion(tag)
+		if !ok || !v.IsPrerelease() || !digestPattern.MatchString(digest) || c.HookURL != "" || c.VersionVariable == "" {
+			return errors.New("Only a server with VERSION_VARIABLE can pin a prerelease as IMAGE:VERSION@sha256:DIGEST.")
+		}
+		c.PinnedDigest = digest
 	}
 	if tag == "" || name == "" {
 		return fmt.Errorf("IMAGE is not an image reference: %s", c.Image)
@@ -148,11 +154,7 @@ func (c *Config) parseImage() error {
 
 // ImageName is IMAGE without its tag, e.g. ghcr.io/meldgrove/handbook.
 func (c Config) ImageName() string {
-	i := strings.LastIndex(c.Image, ":")
-	if i > strings.LastIndex(c.Image, "/") {
-		return c.Image[:i]
-	}
-	return c.Image
+	return imageName(c.Image)
 }
 
 // LoadConfigFromEnvironment is LoadConfig for the running process.

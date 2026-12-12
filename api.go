@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -14,22 +15,28 @@ import (
 
 // Status is what GET /v1/status answers (docs/updates.md, "HTTP API").
 type Status struct {
-	Updater       string      `json:"updater"`
-	Mode          string      `json:"mode"`
-	Channel       string      `json:"channel"`
-	ChannelLocked *string     `json:"channelLocked"`
-	Installed     *string     `json:"installed"`
-	Available     *Update     `json:"available"`
-	Attention     *Update     `json:"attention"`
-	Installing    *Installing `json:"installing"`
-	Last          *LastStatus `json:"last"`
-	Checking      bool        `json:"checking"`
-	CheckedAt     *time.Time  `json:"checkedAt"`
-	Error         *string     `json:"error"`
-	Automatic     bool        `json:"automatic"`
-	Cooldown      *string     `json:"cooldown"`
-	Window        *string     `json:"window"`
-	Timezone      string      `json:"timezone"`
+	Updater             string      `json:"updater"`
+	Mode                string      `json:"mode"`
+	Channel             string      `json:"channel"`
+	ChannelLocked       *string     `json:"channelLocked"`
+	Installed           *string     `json:"installed"`
+	InstalledSource     *string     `json:"installedSource"`
+	ManualSources       bool        `json:"manualSources"`
+	CanInstallAttention bool        `json:"canInstallAttention"`
+	AutomaticBlocked    *string     `json:"automaticBlocked"`
+	Main                *Update     `json:"main"`
+	Unstable            *Update     `json:"unstable"`
+	Available           *Update     `json:"available"`
+	Attention           *Update     `json:"attention"`
+	Installing          *Installing `json:"installing"`
+	Last                *LastStatus `json:"last"`
+	Checking            bool        `json:"checking"`
+	CheckedAt           *time.Time  `json:"checkedAt"`
+	Error               *string     `json:"error"`
+	Automatic           bool        `json:"automatic"`
+	Cooldown            *string     `json:"cooldown"`
+	Window              *string     `json:"window"`
+	Timezone            string      `json:"timezone"`
 	// APIToken is true when API_TOKEN is set, so the API requires it.
 	APIToken bool `json:"apiToken"`
 	// Signature: "required" when updates must carry a signature of
@@ -89,19 +96,22 @@ func (e *Engine) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := Status{
-		Updater:       orDefault(e.cfg.Version, "development"),
-		Mode:          mode,
-		Channel:       "stable",
-		ChannelLocked: optional(stableOnly),
-		Available:     publicUpdate(e.available),
-		Attention:     publicUpdate(e.attention),
-		Checking:      e.checking,
-		Error:         optional(e.checkErr),
-		Automatic:     mode != "off",
-		Window:        nil,
-		Timezone:      e.cfg.TimeZone,
-		APIToken:      e.cfg.APIToken != "",
-		Signature:     optional(e.signature),
+		Updater:             orDefault(e.cfg.Version, "development"),
+		Mode:                mode,
+		Channel:             "stable",
+		ManualSources:       e.manualSources(),
+		CanInstallAttention: mode == "host" && e.pinned(),
+		AutomaticBlocked:    e.automaticBlocked(),
+		ChannelLocked:       optional(stableOnly),
+		Available:           publicUpdate(e.available),
+		Attention:           publicUpdate(e.attention),
+		Checking:            e.checking,
+		Error:               optional(e.checkErr),
+		Automatic:           mode != "off",
+		Window:              nil,
+		Timezone:            e.cfg.TimeZone,
+		APIToken:            e.cfg.APIToken != "",
+		Signature:           optional(e.signature),
 	}
 	s.Cooldown = optional(e.cfg.CooldownText)
 	if e.cfg.Window != nil {
@@ -109,6 +119,10 @@ func (e *Engine) Status() Status {
 	}
 	if e.installed != nil {
 		s.Installed = &e.installed.Text
+		s.InstalledSource = optional(e.installed.source())
+	}
+	if s.ManualSources {
+		s.Main, s.Unstable = publicUpdate(e.main), publicUpdate(e.unstable)
 	}
 	if !e.checkedAt.IsZero() {
 		s.CheckedAt = utc(&e.checkedAt)
@@ -154,9 +168,7 @@ func (e *Engine) Handler(ctx context.Context) http.Handler {
 		writeJSON(w, http.StatusOK, e.Status())
 	})
 	mux.HandleFunc("POST /v1/install", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Version string `json:"version"`
-		}
+		var body selection
 		if !readJSON(w, r, &body) {
 			return
 		}
@@ -167,7 +179,7 @@ func (e *Engine) Handler(ctx context.Context) http.Handler {
 		// At most 8 s, below the 10 s that apps wait: a deploy link that takes
 		// longer answers 202, and the status tells how it ends.
 		failure, accepted, done := do(e, r.Context(), 8*time.Second, func(ctx context.Context) error {
-			return e.manualInstall(ctx, body.Version)
+			return e.manualInstall(ctx, body)
 		})
 		switch {
 		case !accepted:
@@ -245,13 +257,20 @@ func requireToken(token string, next http.Handler) http.Handler {
 	})
 }
 
-// manualInstall installs an offered version at once, regardless of the
-// cooldown, the window, or an earlier failure.
-func (e *Engine) manualInstall(ctx context.Context, version string) error {
+type selection struct {
+	Version string `json:"version"`
+	Source  string `json:"source,omitempty"`
+	Digest  string `json:"digest,omitempty"`
+}
+
+// Only the exact selection the admin confirmed can leave the queue.
+// Older clients send just a version and can install only Stable releases.
+func (e *Engine) manualInstall(ctx context.Context, selected selection) error {
 	e.mu.Lock()
+	version := selected.Version
 	var chosen *offer
-	for _, o := range []*offer{e.available, e.attention} {
-		if o != nil && o.Version == version {
+	for _, o := range []*offer{e.available, e.attention, e.main, e.unstable} {
+		if o != nil && o.Version == version && o.Source == selected.Source && o.Digest == selected.Digest {
 			chosen = o
 		}
 	}
@@ -274,7 +293,8 @@ func (e *Engine) manualInstall(ctx context.Context, version string) error {
 
 func readJSON(w http.ResponseWriter, r *http.Request, into any) bool {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	if err := decoder.Decode(into); err != nil {
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(into); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The request is not the expected JSON."})
 		return false
 	}

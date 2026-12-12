@@ -253,7 +253,7 @@ as_root sh updater-setup.sh > setup.log || fail "the setup of the pinned app fai
 grep -qx "# updater 0.1" /usr/local/lib/meldgrove-updater/deploy || fail "the setup replaced the deploy script of updater 0.1"
 as_root rm /usr/local/lib/meldgrove-updater/deploy
 grep -q "writes each version it installs to APP_TAG" setup.log || fail "the setup did not name the variable: $(cat setup.log)"
-eventually 20 status_has '.mode == "host" and .channelLocked != null and .installed == "1.0.0"' || fail "unexpected status: $(status)"
+eventually 20 status_has '.mode == "host" and .channelLocked != null and .manualSources and .installedSource == "stable" and .installed == "1.0.0"' || fail "unexpected status: $(status)"
 pass "a host setup of protocol 2 lets the app choose versions"
 
 [ "$(agent_revision)" = agent-1 ] || fail "the backup agent runs $(agent_revision)"
@@ -404,10 +404,42 @@ pass "UPDATE_BACKUP=off installs without a dump"
 
 sed -i '/^TEST_DUMP=/d; /^UPDATE_BACKUP=/d' .env
 sed -i '/^  backup-agent:/,/^volumes:/{/^volumes:/!d}' compose.yaml
+# The final test supplies a synthetic approved job to the host. Keep
+# scheduled checks from overwriting the fixture between the two writes.
+sed -i 's/CHECK_INTERVAL: 1$/CHECK_INTERVAL: 3600/' compose.yaml
 version 2.0.2
 eventually 90 status_has '.last.version == "2.0.2" and .last.result == "installed"' || fail "2.0.2 did not install: $(status)"
 eventually 15 journal_has "$pinned_unit.service" "no backup-agent service" || fail "the journal does not say that there is no agent"
 pass "an app without the backup agent installs without a dump"
+
+# These local images have no attestations. As in the digest tests above,
+# seed the state and host request a successful verification would produce.
+# Reassign each tag before the host pulls. Even with pull_policy: always
+# Compose must keep the exact image approved by the operator.
+ask_manual() {
+  local id=$1 build=$2 source=$3 approved=$4
+  docker tag "$app:2.0.2" "$app:$build"
+  docker push --quiet "$app:$build" > /dev/null
+  pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
+{"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$id","version":"$build","digest":"$approved","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
+EOF
+  printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\nmanual=%s\n' "$id" "$build" "$approved" "$source" |
+    pinned_compose exec -T updater sh -c 'cat >/trigger/.request && mv /trigger/.request /trigger/deploy'
+}
+awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
+mv compose.next compose.yaml
+version 2.0.3-main.1
+main_digest=$(registry_digest 2.0.3-main.1)
+ask_manual 0a1d 2.0.3-main.1 main "$main_digest"
+eventually 90 status_has '.last.result == "installed" and .installedSource == "main" and .automaticBlocked != null' || fail "main did not install: $(status)"
+env_tag_is "2.0.3-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
+pinned_revision_is 2.0.3-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
+version 2.0.3-rc.1 unhealthy
+ask_manual 0a1e 2.0.3-rc.1 unstable "$(registry_digest 2.0.3-rc.1)"
+eventually 120 status_has '.last.version == "2.0.3-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
+env_tag_is "2.0.3-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
+pinned_revision_is 2.0.3-main.1 || fail "rollback started $(pinned_revision)"
+pass "a moved tag cannot replace an approved main build or release candidate, even on rollback"
 
 as_root sh updater-setup.sh remove > remove.log || fail "remove failed: $(cat remove.log)"
 grep -q "The database dumps before updates stay in $backups" remove.log || fail "remove does not name the dumps: $(cat remove.log)"
