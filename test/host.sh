@@ -18,7 +18,7 @@ agent=localhost:5557/backup-agent
 project=updater-host-test
 unit=meldgrove-updater-$project
 dir=$(mktemp -d)
-# The second app: versions chosen by channel, pinned in .env (protocol 2).
+# The second app: Stable releases, pinned in .env (protocol 2).
 pinned=updater-host-pinned
 pinned_unit=meldgrove-updater-$pinned
 pinned_dir=$(mktemp -d)
@@ -65,11 +65,13 @@ revision() {
   docker inspect --format '{{index .Config.Labels "test.revision"}}' "$(compose ps --all --quiet "$1")" 2> /dev/null
 }
 revision_is() { [ "$(revision "$2")" = "$1" ]; }
-# publish <n>: push a new app image under the tag 1.0.
+# Keep the release tags of this app separate from the rollback fixtures.
+basic=$app-basic
+# publish <n>: publish Stable release 1.0.n.
 publish() {
-  printf 'FROM %s\nLABEL test.revision=%s\nENTRYPOINT ["sleep"]\nCMD ["3600"]\n' "$image" "$1" |
-    docker build --quiet --tag "$app:1.0" - > /dev/null
-  docker push --quiet "$app:1.0" > /dev/null
+  printf 'FROM %s\nLABEL test.revision=%s org.opencontainers.image.version=1.0.%s\nHEALTHCHECK --interval=1s --timeout=2s --start-period=1s CMD true\nENTRYPOINT ["sleep"]\nCMD ["3600"]\n' "$image" "$1" "$1" |
+    docker build --quiet --tag "$basic:1.0.$1" - > /dev/null
+  docker push --quiet "$basic:1.0.$1" > /dev/null
 }
 
 docker run --detach --name updater-host-test-registry --publish "$registry:5000" \
@@ -82,11 +84,11 @@ publish 1
 cat > "$dir/compose.yaml" << EOF
 services:
   migrate:
-    image: $app:\${APP_TAG:?}
+    image: $basic:\${APP_TAG:?}
     command: ["0"]
     restart: "no"
   app:
-    image: $app:\${APP_TAG:?}
+    image: $basic:\${APP_TAG:?}
     restart: unless-stopped
     depends_on:
       migrate:
@@ -96,7 +98,8 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      IMAGE: $app:\${APP_TAG:?}
+      IMAGE: $basic:\${APP_TAG:?}
+      VERSION_VARIABLE: APP_TAG
       DEPLOY_HOOK_URL: \${UPDATE_DEPLOY_HOOK_URL:-}
       CHECK_INTERVAL: 1
       LISTEN: 127.0.0.1:18091
@@ -105,7 +108,7 @@ services:
 volumes:
   updater:
 EOF
-printf 'COMPOSE_PROJECT_NAME=%s\nAPP_TAG=1.0\n' "$project" > "$dir/.env"
+printf 'COMPOSE_PROJECT_NAME=%s\nAPP_TAG=1.0.1\n' "$project" > "$dir/.env"
 cd "$dir"
 compose up --detach --quiet-pull 2> /dev/null
 eventually 15 logged "no host watches /trigger" || fail "the updater did not say that it is off"
@@ -125,20 +128,20 @@ as_root sh updater-setup.sh > setup.log || fail "the setup failed: $(cat setup.l
 grep -q "Automatic updates of $project are on" setup.log || fail "the setup did not confirm: $(cat setup.log)"
 systemctl is-active --quiet "$unit.path" || fail "$unit.path is not active"
 eventually 15 logged "The host deploys: it watches /trigger" || fail "the updater did not switch to the host"
-eventually 15 logged "Current image" || fail "the updater did not read the current image"
+eventually 15 logged "The host writes them to APP_TAG" || fail "the host did not enable version pinning"
 pass "the setup installs the systemd units, and the updater hands deployments to the host"
 
 publish 2
 eventually 60 revision_is 2 app || fail "the host did not install the new image"
 revision_is 2 migrate || fail "the migration job did not run with the new image"
 [ "$(docker inspect --format '{{.State.ExitCode}}' "$(compose ps --all --quiet migrate)")" = 0 ] || fail "the migration job failed"
-logged "Asking the host to deploy" || fail "the updater did not ask the host"
+grep -qx "APP_TAG=1.0.2" .env || fail "the host did not pin the release"
 eventually 15 systemctl is-active --quiet "$unit.path" || fail "$unit.path is not active after the deployment"
 # grep without -q reads all input: with pipefail, -q can fail journalctl on SIGPIPE.
 journal_has() { as_root journalctl --unit "$1" --no-pager | grep "$2" > /dev/null; }
-eventually 15 journal_has "$unit.service" "Installing the newest image of $app:1.0" ||
+eventually 15 journal_has "$unit.service" "Installing $basic:1.0.2" ||
   fail "the journal does not show the installation"
-pass "a moved tag installs: migration first, then the app"
+pass "a pinned release installs the migration first, then the app"
 
 publish 3
 eventually 60 revision_is 3 app || fail "the host did not install a second new image"
@@ -165,8 +168,8 @@ pass "remove works after docker compose down"
 # version <v> [unhealthy] [migration exit code]: push an app release.
 version() {
   # shellcheck disable=SC2016 # the entrypoint's shell expands $0, not this one
-  printf 'FROM %s\nUSER 0\nLABEL test.revision=%s\nENV MIGRATE_EXIT=%s\nRUN %s\nENTRYPOINT ["sh", "-c", "if [ \\"$0\\" = migrate ]; then exit $MIGRATE_EXIT; fi; exec sleep 3600"]\nHEALTHCHECK --interval=1s --timeout=2s --retries=2 --start-period=1s CMD test -e /healthy\n' \
-    "$image" "$1" "${3:-0}" "$([ "${2:-}" = unhealthy ] && echo true || echo 'touch /healthy')" |
+  printf 'FROM %s\nUSER 0\nLABEL test.revision=%s org.opencontainers.image.version=%s\nENV MIGRATE_EXIT=%s\nRUN %s\nENTRYPOINT ["sh", "-c", "if [ \\"$0\\" = migrate ]; then exit $MIGRATE_EXIT; fi; exec sleep 3600"]\nHEALTHCHECK --interval=1s --timeout=2s --retries=2 --start-period=1s CMD test -e /healthy\n' \
+    "$image" "$1" "$1" "${3:-0}" "$([ "${2:-}" = unhealthy ] && echo true || echo 'touch /healthy')" |
     docker build --quiet --tag "$app:$1" - > /dev/null
   docker push --quiet "$app:$1" > /dev/null
 }
@@ -250,7 +253,7 @@ as_root sh updater-setup.sh > setup.log || fail "the setup of the pinned app fai
 grep -qx "# updater 0.1" /usr/local/lib/meldgrove-updater/deploy || fail "the setup replaced the deploy script of updater 0.1"
 as_root rm /usr/local/lib/meldgrove-updater/deploy
 grep -q "writes each version it installs to APP_TAG" setup.log || fail "the setup did not name the variable: $(cat setup.log)"
-eventually 20 status_has '.mode == "host" and .channelLocked == null and .installed == "1.0.0"' || fail "unexpected status: $(status)"
+eventually 20 status_has '.mode == "host" and .channelLocked != null and .manualSources and .installedSource == "stable" and .installed == "1.0.0"' || fail "unexpected status: $(status)"
 pass "a host setup of protocol 2 lets the app choose versions"
 
 [ "$(agent_revision)" = agent-1 ] || fail "the backup agent runs $(agent_revision)"
@@ -312,24 +315,29 @@ if [ "$(dump_count)" != 2 ] || as_root test -e "$first_dump"; then
 fi
 pass "the server keeps the two newest dumps"
 
-pinned_compose exec -T updater updater channel preview > /dev/null || fail "could not switch to preview"
+if pinned_compose exec -T updater updater channel preview > /dev/null 2>&1; then fail "accepted the old Preview channel"; fi
 version 1.0.4-preview.1
-eventually 90 status_has '.last.version == "1.0.4-preview.1" and .last.result == "installed"' || fail "the preview did not install: $(status)"
-env_tag_is 1.0.4-preview.1 || fail ".env has APP_TAG=$(env_tag)"
-pass "the Preview channel installs previews"
+version 1.0.4-rc.1
+version 1.0.4-main.1
+version 1.0.4
+eventually 90 status_has '.last.version == "1.0.4" and .last.result == "installed"' || fail "the release did not install: $(status)"
+env_tag_is 1.0.4 || fail ".env has APP_TAG=$(env_tag)"
+pass "only the final release installs automatically"
 
-pinned_compose exec -T updater updater channel stable > /dev/null || fail "could not switch back to stable"
 version 2.0.0
 eventually 30 status_has '.channel == "stable" and .attention.version == "2.0.0" and .available == null' || fail "2.0.0 is not shown as needing upgrade steps: $(status)"
 sleep 3
-env_tag_is 1.0.4-preview.1 || fail "a new series installed on its own"
+env_tag_is 1.0.4 || fail "a new series installed on its own"
+# The digest fixtures below write a matching request and state. Pause
+# scheduled state writes until the second request restarts this updater.
+sed -i 's/CHECK_INTERVAL: 1$/CHECK_INTERVAL: 3600/' compose.yaml
 pinned_compose exec -T updater updater install 2.0.0 > /dev/null || fail "the manual install was refused"
 eventually 90 status_has '.last.version == "2.0.0" and .last.result == "installed"' || fail "2.0.0 did not install: $(status)"
 pinned_revision_is 2.0.0 || fail "the app runs $(pinned_revision)"
 pass "a new series waits for an admin, who installs it"
 
 docker image ls "$app" --format "{{.Tag}}" | grep -x 1.0.0 > /dev/null && fail "the oldest release was not removed"
-docker image ls "$app" --format "{{.Tag}}" | grep -x 1.0.4-preview.1 > /dev/null || fail "the version before was removed"
+docker image ls "$app" --format "{{.Tag}}" | grep -x 1.0.4 > /dev/null || fail "the version before was removed"
 eventually 15 journal_has "$pinned_unit.service" "rolled-back: 1.0.2" || fail "the journal does not show the rollback"
 pass "older releases are removed, the one before is kept, the journal tells"
 
@@ -342,6 +350,9 @@ registry_digest() {
     "http://$registry/v2/app/manifests/$1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p'
 }
 ask() {
+  pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
+{"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$1","version":"$2","digest":"$3","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
+EOF
   pinned_compose exec -T updater sh -c "printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\n' '$1' '$2' '$3' > /trigger/.request && mv /trigger/.request /trigger/deploy"
 }
 journal_count() { as_root journalctl --unit "$pinned_unit.service" --no-pager | grep -c "$1" || true; }
@@ -362,6 +373,7 @@ awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_
 mv compose.next compose.yaml
 # Nanoseconds: the refused request above pulled the tag, maybe in this very
 # second, and docker events counts whole seconds otherwise.
+sed -i 's/CHECK_INTERVAL: 3600$/CHECK_INTERVAL: 1/' compose.yaml
 since=$(date +%s.%N)
 ask 0a1c 2.0.0 "$digest"
 eventually 120 installed_again || fail "a request with the image's digest did not install"
@@ -392,10 +404,42 @@ pass "UPDATE_BACKUP=off installs without a dump"
 
 sed -i '/^TEST_DUMP=/d; /^UPDATE_BACKUP=/d' .env
 sed -i '/^  backup-agent:/,/^volumes:/{/^volumes:/!d}' compose.yaml
+# The final test supplies a synthetic approved job to the host. Keep
+# scheduled checks from overwriting the fixture between the two writes.
+sed -i 's/CHECK_INTERVAL: 1$/CHECK_INTERVAL: 3600/' compose.yaml
 version 2.0.2
 eventually 90 status_has '.last.version == "2.0.2" and .last.result == "installed"' || fail "2.0.2 did not install: $(status)"
 eventually 15 journal_has "$pinned_unit.service" "no backup-agent service" || fail "the journal does not say that there is no agent"
 pass "an app without the backup agent installs without a dump"
+
+# These local images have no attestations. As in the digest tests above,
+# seed the state and host request a successful verification would produce.
+# Reassign each tag before the host pulls. Even with pull_policy: always
+# Compose must keep the exact image approved by the operator.
+ask_manual() {
+  local id=$1 build=$2 source=$3 approved=$4
+  docker tag "$app:2.0.2" "$app:$build"
+  docker push --quiet "$app:$build" > /dev/null
+  pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
+{"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$id","version":"$build","digest":"$approved","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
+EOF
+  printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\nmanual=%s\n' "$id" "$build" "$approved" "$source" |
+    pinned_compose exec -T updater sh -c 'cat >/trigger/.request && mv /trigger/.request /trigger/deploy'
+}
+awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
+mv compose.next compose.yaml
+version 2.0.3-main.1
+main_digest=$(registry_digest 2.0.3-main.1)
+ask_manual 0a1d 2.0.3-main.1 main "$main_digest"
+eventually 90 status_has '.last.result == "installed" and .installedSource == "main" and .automaticBlocked != null' || fail "main did not install: $(status)"
+env_tag_is "2.0.3-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
+pinned_revision_is 2.0.3-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
+version 2.0.3-rc.1 unhealthy
+ask_manual 0a1e 2.0.3-rc.1 unstable "$(registry_digest 2.0.3-rc.1)"
+eventually 120 status_has '.last.version == "2.0.3-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
+env_tag_is "2.0.3-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
+pinned_revision_is 2.0.3-main.1 || fail "rollback started $(pinned_revision)"
+pass "a moved tag cannot replace an approved main build or release candidate, even on rollback"
 
 as_root sh updater-setup.sh remove > remove.log || fail "remove failed: $(cat remove.log)"
 grep -q "The database dumps before updates stay in $backups" remove.log || fail "remove does not name the dumps: $(cat remove.log)"

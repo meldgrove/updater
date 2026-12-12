@@ -57,4 +57,4 @@ jobs:
       upgrade_doc: README.md
       title: Meldgrove Updater
       description: "Installs new releases or previews of a self-hosted app: through a platform's deploy link or the server's host setup, with rollback, and with an API for the app's update button."
-      license: Apache-2.0
+      license: AGPL-3.0-only

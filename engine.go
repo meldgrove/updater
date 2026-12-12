@@ -28,19 +28,20 @@ type Engine struct {
 
 	requests chan func(context.Context)
 
-	mu           sync.Mutex
-	state        State
-	installed    *Version // pinned: the version that runs
-	available    *offer
-	attention    *offer
-	checking     bool
-	checkedAt    time.Time
-	checkErr     string
-	versionsSeen []Version // the registry's versions at the last check, newest first
-	wakeAt       time.Time // a ready update waits for the window to open
-	infos        map[string]ImageInfo
-	logged       map[string]time.Time
-	lastMode     string
+	mu             sync.Mutex
+	state          State
+	installed      *Version // pinned: the version that runs
+	available      *offer
+	attention      *offer
+	main, unstable *offer
+	checking       bool
+	checkedAt      time.Time
+	checkErr       string
+	versionsSeen   []Version // the registry's versions at the last check, newest first
+	wakeAt         time.Time // a ready update waits for the window to open
+	infos          map[string]ImageInfo
+	logged         map[string]time.Time
+	lastMode       string
 
 	signatures *Signatures
 	signature  string                 // required, not-signed, or "" while not known (Status)
@@ -50,14 +51,18 @@ type Engine struct {
 // offer is an update the app can show.
 type offer struct {
 	Update
-	version  *Version   // nil for an image without a version
-	digest   string     // following a tag: the image it points to
-	released *time.Time // the GitHub release date, which the cooldown counts from
+	version          *Version
+	compatibleDigest string     // signed Stable release containing the pinned build
+	digest           string     // following a tag: the image it points to
+	released         *time.Time // the GitHub release date, which the cooldown counts from
 }
 
 // Update is an update as the API shows it (docs/updates.md, "HTTP API").
 type Update struct {
 	Version     string     `json:"version"`
+	Source      string     `json:"source,omitempty"`
+	Digest      string     `json:"digest,omitempty"`
+	Revision    string     `json:"revision,omitempty"`
 	Preview     bool       `json:"preview"`
 	PublishedAt *time.Time `json:"publishedAt"`
 	URL         *string    `json:"url"`
@@ -109,15 +114,15 @@ func (e *Engine) mode() string {
 	if e.cfg.HookURL != "" {
 		return "platform"
 	}
-	if watched, _, _ := e.host(); watched {
+	if watched, protocol, _ := e.host(); watched && protocol == 2 && e.cfg.VersionVariable != "" {
 		return "host"
 	}
 	return "off"
 }
 
-// pinned tells whether the updater chooses versions by channel and the host
-// pins them, or follows the image tag (a platform, an older host setup, or no
-// VERSION_VARIABLE).
+// pinned reports whether the host can write an exact version to .env.
+// Other installations track the tag for information. Only a platform
+// can deploy without writing an exact version.
 func (e *Engine) pinned() bool {
 	if e.cfg.HookURL != "" || e.cfg.VersionVariable == "" {
 		return false
@@ -126,18 +131,7 @@ func (e *Engine) pinned() bool {
 	return !watched || protocol == 2
 }
 
-func (e *Engine) channelLocked() string {
-	switch {
-	case e.pinned():
-		return ""
-	case e.cfg.HookURL != "":
-		return fmt.Sprintf("The image tag %s set where the app is deployed decides which updates install (the tag preview gives previews). Change it there.", e.cfg.Tag)
-	case e.cfg.VersionVariable == "":
-		return fmt.Sprintf("compose.yaml sets no VERSION_VARIABLE for the updater, so the image tag %s decides which updates install.", e.cfg.Tag)
-	default:
-		return "This server's update setup is from an older updater. Run the host setup again to choose the channel here (deployment guide)."
-	}
-}
+const stableOnly = "Only Stable releases install automatically."
 
 func (e *Engine) save() error {
 	err := e.state.save(e.path("state.json"))
@@ -176,12 +170,20 @@ func (e *Engine) start() {
 	fresh := e.state.Container != e.hostname || e.state.Image != e.cfg.Image
 	e.state.Container, e.state.Image = e.hostname, e.cfg.Image
 	e.lastMode = e.mode()
-	if e.state.Channel == "" {
-		e.state.Channel = "stable"
-		if v, ok := ParseVersion(e.cfg.Tag); e.cfg.Tag == "preview" || (ok && v.IsPreview()) {
-			e.state.Channel = "preview"
+	// Do not replay an old Preview request (including a release that
+	// skipped the cooldown). A missing request is already in progress:
+	// keep following its result instead of starting another installation.
+	if i := e.state.Install; i != nil {
+		dropped := !e.state.pendingAllowed() && os.Remove(e.path("deploy")) == nil
+		if dropped || e.cancelled(i) {
+			if i.Legacy {
+				e.state.InstalledDigest = i.Previous
+			}
+			e.state.Last = &Last{Version: i.Version, Result: "failed", Message: "Cancelled an invalid or outdated update request. Check for updates again.", FinishedAt: e.now()}
+			e.state.Install = nil
 		}
 	}
+	e.state.Channel = "stable"
 	if v, ok := ParseVersion(e.cfg.Tag); ok {
 		e.installed = &v
 		e.state.Installed = v.Text
@@ -198,10 +200,13 @@ func (e *Engine) start() {
 		// An older host setup recreated this container: it installed.
 		e.finish(Last{Version: e.state.Install.Version, Result: "accepted", FinishedAt: e.now()})
 	}
-	e.save()
+	if e.save() == nil {
+		_ = os.Remove(e.path("cancelled"))
+	}
 }
 
 func imageName(image string) string {
+	image, _, _ = strings.Cut(image, "@")
 	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
 		return image[:i]
 	}
@@ -310,9 +315,14 @@ func (e *Engine) check(ctx context.Context) {
 	if err == nil {
 		err = e.updateSignature(ctx)
 	}
+	var main, unstable *offer
+	if err == nil && e.manualSources() {
+		main, unstable = e.findBuilds(ctx)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.checking = false
+	e.main, e.unstable = main, unstable
 	if err != nil {
 		if e.checkErr != err.Error() {
 			e.logf("%s", err.Error())
@@ -359,7 +369,7 @@ func (e *Engine) versions(ctx context.Context) ([]Version, error) {
 	return versions, nil
 }
 
-// checkPinned: the channel decides (docs: "Rules").
+// checkPinned offers only Stable releases to existing clients.
 func (e *Engine) checkPinned(ctx context.Context) error {
 	e.mu.Lock()
 	installed := e.installed
@@ -388,7 +398,6 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 	}
 	e.mu.Lock()
 	e.versionsSeen = all
-	channel := e.state.Channel
 	now := e.now()
 	// Forget versions at or below the installed one, but not while an
 	// installation runs: the container of the version being tried may
@@ -407,13 +416,13 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 	}
 	var inSeries, newer []Version
 	for _, v := range all {
-		if v.Compare(*installed) <= 0 || (channel == "stable" && v.IsPreview()) {
+		if v.Compare(*installed) <= 0 || v.IsPrerelease() {
 			continue
 		}
 		if _, ok := e.state.Seen[v.Text]; !ok {
 			e.state.Seen[v.Text] = now.Unix()
 		}
-		if channel == "preview" || v.Series() == installed.Series() {
+		if v.Series() == installed.Series() {
 			inSeries = append(inSeries, v)
 		} else {
 			newer = append(newer, v)
@@ -424,6 +433,9 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 	var available, attention *offer
 	if v, ok := Newest(inSeries); ok {
 		available = e.describe(ctx, v, *installed, all)
+		if installed.IsPrerelease() {
+			available.compatibleDigest = e.compatibleRelease(ctx, *installed, v)
+		}
 		available.InstallsAt = e.installsAt(ctx, available)
 	}
 	if v, ok := Newest(newer); ok {
@@ -442,32 +454,13 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 
 // describe finds the notes, link and date of a version.
 func (e *Engine) describe(ctx context.Context, v Version, installed Version, all []Version) *offer {
-	o := &offer{version: &v, Update: Update{Version: v.Text, Preview: v.IsPreview(), Notes: []string{}}}
+	o := &offer{version: &v, Update: Update{Version: v.Text, Preview: v.IsPrerelease(), Notes: []string{}}}
 	info, _ := e.info(ctx, v.Text)
 	repo, hasRepo := ownerRepo(orDefault(e.cfg.Source, info.Source))
 	if created, err := time.Parse(time.RFC3339, info.Created); err == nil {
 		o.PublishedAt = &created
 	}
-	if v.IsPreview() {
-		if !hasRepo {
-			return o
-		}
-		base := "v" + installed.Text
-		if installed.IsPreview() {
-			base = ""
-			if before, err := e.info(ctx, installed.Text); err == nil {
-				base = before.Revision
-			}
-		}
-		if base != "" && info.Revision != "" {
-			link := fmt.Sprintf("https://github.com/%s/compare/%s...%s", repo, base, info.Revision)
-			o.URL = &link
-			if notes, err := e.github.Changes(ctx, repo, base, info.Revision); err == nil {
-				o.Notes, o.Changes = limitNotes(notes)
-			}
-		}
-		return o
-	}
+
 	if !hasRepo {
 		return o
 	}
@@ -486,7 +479,7 @@ func (e *Engine) describe(ctx context.Context, v Version, installed Version, all
 	var notes []string
 	count := 0
 	for _, r := range all {
-		if r.IsPreview() || r.Compare(v) > 0 || r.Compare(installed) <= 0 {
+		if r.IsPrerelease() || r.Compare(v) > 0 || r.Compare(installed) <= 0 {
 			continue
 		}
 		if count++; count > 5 {
@@ -515,12 +508,10 @@ func limitNotes(notes []string) ([]string, int) {
 	return unique, len(unique)
 }
 
-// readyAt is when a version may install automatically: previews and the
-// Preview channel at once, releases on Stable once out for the cooldown
-// (from the GitHub release date, or when the updater first saw it).
+// The cooldown starts at the release date or the first registry check
+// that saw the release. A moving tag always uses the first sighting.
 func (e *Engine) readyAt(ctx context.Context, o *offer) time.Time {
 	e.mu.Lock()
-	channel := e.state.Channel
 	key := o.Version
 	if o.digest != "" {
 		key = o.digest
@@ -530,10 +521,6 @@ func (e *Engine) readyAt(ctx context.Context, o *offer) time.Time {
 		seen = e.now()
 	}
 	e.mu.Unlock()
-	// Previews also on a platform that follows the tag preview.
-	if o.version != nil && (o.version.IsPreview() || (e.pinned() && channel == "preview")) {
-		return seen
-	}
 	out := seen
 	if o.released != nil && e.pinned() {
 		out = *o.released
@@ -550,7 +537,7 @@ func (e *Engine) installsAt(ctx context.Context, o *offer) *time.Time {
 		o.Failed = &failed
 		return nil
 	}
-	if e.mode() == "off" {
+	if e.mode() == "off" || !e.canSchedule(o) {
 		return nil
 	}
 	at := e.readyAt(ctx, o)
@@ -595,11 +582,7 @@ func (e *Engine) checkTag(ctx context.Context) error {
 		if _, ok := e.state.Seen[latest]; !ok {
 			// A newer image starts the cooldown again.
 			e.state.Seen = map[string]int64{latest: e.now().Unix()}
-			if e.cfg.Cooldown == 0 || e.cfg.Tag == "preview" { // previews: no cooldown
-				e.logf("%s points to a new image: %s.", e.cfg.Image, latest)
-			} else {
-				e.logf("%s points to a new image: %s. It installs once it has been out for %s.", e.cfg.Image, latest, e.cfg.CooldownText)
-			}
+			e.logf("%s points to a new image: %s.", e.cfg.Image, latest)
 		}
 	} else {
 		e.state.Seen = map[string]int64{}
@@ -610,27 +593,25 @@ func (e *Engine) checkTag(ctx context.Context) error {
 	if versions, err := e.versions(ctx); err == nil {
 		all = versions
 	}
-	if latest != installedDigest {
-		info, _ := e.info(ctx, latest)
-		if v, ok := ParseVersion(info.Version); ok && installed != nil {
-			available = e.describe(ctx, v, *installed, all)
-		} else {
-			available = &offer{Update: Update{Version: "sha256:" + shortDigest(latest), Notes: []string{}}}
-			if v, ok := ParseVersion(info.Version); ok {
-				available.Version, available.version, available.Preview = v.Text, &v, v.IsPreview()
-			}
+	if latest != installedDigest && installed != nil && stableTag(e.cfg.Tag) {
+		info, err := e.info(ctx, latest)
+		if err != nil {
+			return err
 		}
-		available.digest = latest
-		available.InstallsAt = e.installsAt(ctx, available)
+		if v, ok := ParseVersion(info.Version); ok && !v.IsPrerelease() && v.Series() == installed.Series() && reachedBy(e.cfg.Tag, v) {
+			available = e.describe(ctx, v, *installed, all)
+			available.digest = latest
+			available.InstallsAt = e.installsAt(ctx, available)
+		}
 	}
 
 	// A release that the tag never reaches needs someone to change the tag.
 	var attention *offer
 	for _, r := range all {
-		if r.IsPreview() {
+		if r.IsPrerelease() {
 			continue
 		}
-		if !reachedBy(e.cfg.Tag, r) && (installed == nil || r.Compare(*installed) > 0) && beyondTag(e.cfg.Tag, r) {
+		if (installed == nil || r.Compare(*installed) > 0) && (beyondTag(e.cfg.Tag, r) || (installed != nil && r.Series() != installed.Series())) {
 			if installed != nil {
 				attention = e.describe(ctx, r, *installed, all)
 			} else {
@@ -656,7 +637,7 @@ func beyondTag(tag string, v Version) bool {
 		return false
 	}
 	t, ok := ParseVersion(tag + strings.Repeat(".0", 3-parts))
-	if !ok || t.IsPreview() {
+	if !ok || t.IsPrerelease() {
 		return false
 	}
 	a := []int{v.Major, v.Minor, v.Patch}[:parts]
@@ -669,12 +650,17 @@ func beyondTag(tag string, v Version) bool {
 	return false
 }
 
-func shortDigest(digest string) string {
-	hexPart := strings.TrimPrefix(digest, "sha256:")
-	if len(hexPart) > 12 {
-		return hexPart[:12]
+func (e *Engine) canSchedule(o *offer) bool {
+	e.mu.Lock()
+	installed := e.installed
+	e.mu.Unlock()
+	if installed == nil || o.version == nil || o.version.IsPrerelease() || o.version.Series() != installed.Series() {
+		return false
 	}
-	return hexPart
+	if installed.IsPrerelease() {
+		return e.manualSources() && o.compatibleDigest != ""
+	}
+	return stableTag(e.cfg.Tag)
 }
 
 // autoInstall installs what is due (docs: "Automatic install").
@@ -689,11 +675,11 @@ func (e *Engine) autoInstall(ctx context.Context) {
 	e.wakeAt = time.Time{}
 	e.mu.Unlock()
 	// Only from a check that just succeeded: an older offer may be gone.
-	if busy || available == nil || stale {
+	if busy || available == nil || stale || !e.canSchedule(available) {
 		return
 	}
 	var due *offer
-	if e.pinned() {
+	if e.pinned() && available.compatibleDigest == "" {
 		due = e.dueVersion(ctx)
 	} else if available.InstallsAt != nil && !available.InstallsAt.After(e.now()) {
 		due = available
@@ -717,10 +703,9 @@ func (e *Engine) autoInstall(ctx context.Context) {
 func (e *Engine) dueVersion(ctx context.Context) *offer {
 	e.mu.Lock()
 	installed := e.installed
-	channel := e.state.Channel
 	all := e.versionsSeen
 	e.mu.Unlock()
-	if installed == nil {
+	if installed == nil || installed.IsPrerelease() {
 		return nil
 	}
 	now := e.now()
@@ -728,7 +713,7 @@ func (e *Engine) dueVersion(ctx context.Context) *offer {
 		if v.Compare(*installed) <= 0 {
 			break
 		}
-		if channel == "stable" && (v.IsPreview() || v.Series() != installed.Series()) {
+		if v.IsPrerelease() || v.Series() != installed.Series() {
 			continue
 		}
 		e.mu.Lock()
@@ -737,13 +722,13 @@ func (e *Engine) dueVersion(ctx context.Context) *offer {
 		if failed {
 			continue
 		}
-		o := &offer{version: &v, Update: Update{Version: v.Text, Preview: v.IsPreview(), Notes: []string{}}}
+		o := &offer{version: &v, Update: Update{Version: v.Text, Preview: v.IsPrerelease(), Notes: []string{}}}
 		e.mu.Lock()
 		if e.available != nil && e.available.Version == v.Text {
 			o = e.available
 		}
 		e.mu.Unlock()
-		if o.released == nil && channel == "stable" {
+		if o.released == nil {
 			o = e.describe(ctx, v, *installed, all)
 		}
 		cooled := e.readyAt(ctx, o)
@@ -771,8 +756,6 @@ func (e *Engine) dueVersion(ctx context.Context) *offer {
 	return nil
 }
 
-var errNotOffered = errors.New("not offered")
-
 // install starts an installation: manual from the app, or automatic.
 func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 	mode := e.mode()
@@ -785,13 +768,40 @@ func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 	if installing != nil {
 		return fmt.Errorf("%s is being installed.", installing.Version)
 	}
+	if o.version == nil || (!manual && !e.canSchedule(o)) || e.pinned() != (o.digest == "") {
+		return errors.New("This update is not eligible. Check for updates again.")
+	}
 	// Before anything is asked of the platform or the server.
-	digest, err := e.checkSignature(ctx, o)
+	digest, err := e.installDigest(ctx, o, manual)
 	if err != nil {
 		return err
 	}
+	// Even without a signature, a tag must not silently change the selected
+	// version. Resolve the digest again before handing a tag to a platform.
+	if digest == "" {
+		if o.digest != "" {
+			current, err := e.registry.Digest(ctx, e.cfg.Tag)
+			if err != nil || current != o.digest {
+				return errors.New("The image tag changed. Check for updates again.")
+			}
+		} else {
+			info, err := e.registry.Info(ctx, o.Version)
+			if err != nil {
+				return err
+			}
+			if info.Version != o.Version {
+				return errors.New("The release tag does not match the image version.")
+			}
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if mode != e.mode() || e.pinned() != (o.digest == "") {
+		return errors.New("Update settings changed. Check for updates again.")
+	}
+	if e.installed == nil || o.version.Compare(*e.installed) <= 0 {
+		return errors.New("This version is not newer than the installed version.")
+	}
 	if e.state.Install != nil {
 		return fmt.Errorf("%s is being installed.", e.state.Install.Version)
 	}
@@ -828,18 +838,12 @@ func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 	case e.pinned():
 		// Saved before the request: if this container stops right after, the
 		// next one still knows which result to wait for.
-		e.state.Install = &Install{ID: id, Version: o.Version, Previous: previous, StartedAt: e.now(), Manual: manual, Stage: "requested"}
+		e.state.Install = &Install{ID: id, Version: o.Version, Previous: previous, StartedAt: e.now(), Manual: manual, StableOnly: true, Digest: digest, Stage: "requested"}
 		if err := e.save(); err != nil {
 			e.state.Install = nil
 			return fmt.Errorf("Cannot keep the state in %s, so nothing is installed: %v", e.cfg.Trigger, err)
 		}
-		request := fmt.Sprintf("protocol=2\nid=%s\nversion=%s\n", id, o.Version)
-		if digest != "" {
-			// The image whose signature was checked: a deploy script of
-			// updater 0.2.5 or later installs nothing else (older ones ignore
-			// the line).
-			request += "digest=" + digest + "\n"
-		}
+		request := e.state.Install.request()
 		if err := writeAtomic(e.path("deploy"), []byte(request), 0o644); err != nil {
 			e.state.Install = nil
 			e.save()
@@ -849,24 +853,7 @@ func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 		_ = e.save()
 		e.logf("Asking the host to install %s.", o.Version)
 	default:
-		// A host setup of updater 0.1 (or no VERSION_VARIABLE): the host
-		// deploys what the tag points to. Previous keeps the digest before.
-		e.state.Install = &Install{ID: id, Version: o.Version, Previous: e.state.InstalledDigest, StartedAt: e.now(), Manual: manual, Stage: "deploying", Legacy: true}
-		e.state.InstalledDigest = o.digest
-		if err := e.save(); err != nil {
-			e.state.InstalledDigest = e.state.Install.Previous
-			e.state.Install = nil
-			return fmt.Errorf("Cannot keep the state in %s, so nothing is installed: %v", e.cfg.Trigger, err)
-		}
-		if err := writeAtomic(e.path("deploy"), []byte(o.digest+"\n"), 0o644); err != nil {
-			e.state.InstalledDigest = e.state.Install.Previous
-			e.state.Install = nil
-			e.save()
-			return fmt.Errorf("Cannot write to %s: %v", e.cfg.Trigger, err)
-		}
-		e.state.Install.Published = true
-		_ = e.save()
-		e.logf("Asking the host to deploy.")
+		return errors.New("The host setup changed. Check for updates again.")
 	}
 	return nil
 }
@@ -908,9 +895,11 @@ func (e *Engine) finish(last Last) {
 			message = "The installation failed."
 		}
 		e.state.Failed[last.Version] = message
-		if e.available != nil && e.available.Version == last.Version {
-			e.available.Failed = &message
-			e.available.InstallsAt = nil
+		for _, o := range []*offer{e.available, e.attention, e.main, e.unstable} {
+			if o != nil && o.Version == last.Version {
+				o.Failed = &message
+				o.InstallsAt = nil
+			}
 		}
 	}
 	if last.Result == "installed" {
@@ -918,9 +907,16 @@ func (e *Engine) finish(last Last) {
 			e.installed = &v
 			e.state.Installed = v.Text
 		}
-		e.available, e.attention = nil, nil
+		e.available, e.attention, e.main, e.unstable = nil, nil, nil, nil
 	}
 	e.save()
+}
+
+// A rejected request never reached the host. A matching marker lets
+// the updater report that immediately, even if it just restarted.
+func (e *Engine) cancelled(i *Install) bool {
+	fields, _ := readFields(e.path("cancelled"))
+	return i.ID != "" && fields["id"] == i.ID
 }
 
 // pollHost follows an installation on the host: its stage and its result.
@@ -932,6 +928,10 @@ func (e *Engine) pollHost() {
 		return
 	}
 	pending := exists(e.path("deploy"))
+	if !pending && e.cancelled(install) {
+		e.finish(Last{Version: install.Version, Result: "failed", Message: "The request no longer matches the approved build. Check for updates again.", FinishedAt: e.now()})
+		return
+	}
 	age := e.now().Sub(install.StartedAt)
 	if install.Legacy {
 		if !pending && !install.Published {

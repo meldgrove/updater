@@ -103,9 +103,7 @@ cat > "$deploy.new" << 'EOF'
 # what the updater of a Docker Compose project asks for. systemd starts it
 # when the updater leaves its request in the volume at /trigger.
 #
-#   deploy <project>           install the requested version (or, for a
-#                              request without version, the newest image of
-#                              the tag)
+#   deploy <project>           install the requested version
 #   deploy <project> updater   recreate only the updater container
 #
 # A version is installed by pulling the image, dumping the database, writing
@@ -227,18 +225,8 @@ fi
 field() { printf '%s\n' "$request" | sed -n "s/^$1=//p" | head -n 1; }
 
 if [ "$(field protocol)" != 2 ]; then
-  # A request without version (updater 0.1, or no VERSION_VARIABLE): the
-  # newest image of the tag.
-  if [ "$(printf '%s\n' "$request" | wc -l)" != 1 ] || ! printf '%s\n' "$request" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
-    echo "No valid request from the updater; nothing to install."
-    exit 0
-  fi
-  echo "Installing the newest image of $image."
-  docker pull --quiet "$image"
-  docker pull --quiet "$updater_image" || echo "Could not pull the updater's image; it keeps the one it has." >&2
-  pull_agent "$@"
-  compose "$@" up --detach --quiet-pull
-  exit
+  echo "No pinned version from the updater. Nothing to install."
+  exit 0
 fi
 
 id=$(field id)
@@ -246,6 +234,7 @@ version=$(field version)
 # The image the updater checked; requests of updater 0.2.4 or older, and of
 # apps whose images are not signed, name none.
 digest=$(field digest)
+manual=$(field manual)
 case $id in '' | *[!0-9a-f]*) echo "The request has no valid id." >&2 && exit 1 ;; esac
 
 progress() { updater host-report progress "$id" "$1" > /dev/null 2>&1 || true; }
@@ -276,8 +265,14 @@ last_error() {
   printf '%s' "$line"
 }
 
-if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?'; then
-  finish failed "The updater asked for '$version', which is no version."
+case "$manual" in
+  "") pattern='[0-9]+\.[0-9]+\.[0-9]+' ;;
+  main) pattern='[0-9]+\.[0-9]+\.[0-9]+-main\.[1-9][0-9]*' ;;
+  unstable) pattern='[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*' ;;
+  *) finish failed "Unknown update source." && exit 1 ;;
+esac
+if ! printf '%s\n' "$version" | grep -Eqx "$pattern" || { [ -n "$manual" ] && [ -z "$digest" ]; }; then
+  finish failed "The version or digest does not match the requested source."
   exit 1
 fi
 if [ -n "$digest" ] && ! printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
@@ -292,7 +287,15 @@ fi
 # IMAGE, never from the request.
 name=${image%@*}
 case ${name##*/} in *:*) repository=${name%:*} before=${name##*:} ;; *) repository=$name before="" ;; esac
-target=$repository:$version
+# Compose resolves a tag with an attached digest by digest alone. Retain
+# the exact version for the updater and the digest for future deployments.
+pin=$version
+pull=$repository:$version
+if [ -n "$manual" ]; then
+  pin=$version@$digest
+  pull=$repository@$digest
+fi
+target=$repository:$pin
 
 # The env file to change: the last one that sets the variable (Compose reads
 # them in order), else the first, else .env.
@@ -364,7 +367,7 @@ restart() {
 
 echo "Installing $target."
 progress pulling
-if ! docker pull --quiet "$target" > "$log" 2>&1; then
+if ! docker pull --quiet "$pull" > "$log" 2>&1; then
   cat "$log" >&2
   finish failed "Could not download $target: $(last_error "$log")"
   exit 1
@@ -372,7 +375,7 @@ fi
 # The tag may have moved since the updater checked the image's signature:
 # then the pulled image is another one, and nothing changes.
 if [ -n "$digest" ]; then
-  pulled=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$target" 2> /dev/null | sed -n 's/^.*@//p')
+  pulled=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$pull" 2> /dev/null | sed -n 's/^.*@//p')
   if ! printf '%s\n' "$pulled" | grep -Fx "$digest" > /dev/null; then
     finish failed "The image $target on the registry is not the one whose signature the updater checked ($digest): its tag moved after the check. Nothing was changed. Ask the maintainers."
     exit 1
@@ -402,11 +405,11 @@ else
   # The version that runs now names the dump; for a tag such as 0.3, the
   # version label of the image a running container of the app was made from.
   label=$before
-  if ! printf '%s\n' "$label" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?'; then
+  if ! printf '%s\n' "$label" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?'; then
     exact=$(docker ps --quiet --filter "label=com.docker.compose.project=$project" | while read -r running_container; do
       docker inspect --format '{{.Config.Image}} {{index .Config.Labels "org.opencontainers.image.version"}}' "$running_container"
     done | awk -v image="$name" '$1 == image { print $2; exit }')
-    if printf '%s\n' "$exact" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?'; then label=$exact; fi
+    if printf '%s\n' "$exact" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?'; then label=$exact; fi
   fi
   case $label in '' | *[!A-Za-z0-9._-]*) label=unknown ;; esac
   next=$backups/$project-$label-$(date -u +%Y%m%dT%H%M%SZ).dump
@@ -440,7 +443,7 @@ fi
 
 # Every assignment of the variable gets the version; it is added when missing.
 cp "$env_file" "$state/env.before"
-awk -v name="$variable" -v value="$version" '
+awk -v name="$variable" -v value="$pin" '
   BEGIN { pattern = "^[ \t]*(export[ \t]+)?" name "[ \t]*[=:]" }
   $0 ~ pattern { print name "=" value; found = 1; next }
   { print }
@@ -462,7 +465,7 @@ images=$(compose "$@" config --images 2> "$log" | awk -v repository="$repository
   }')
 if [ -z "$images" ] || printf '%s\n' "$images" | grep -Fvxq "$target"; then
   replace_env "$state/env.before" || echo "Could not restore $env_file from $state/env.before." >&2
-  finish failed "After writing $variable=$version to $env_file, Docker Compose still does not run $target. Check where $variable is set."
+  finish failed "After writing $variable=$pin to $env_file, Docker Compose still does not run $target. Check where $variable is set."
   exit 1
 fi
 
@@ -473,7 +476,7 @@ if restart "$@"; then
   # Keep this version and the one before; untag older images of the app.
   docker image ls "$repository" --format '{{.Tag}}' | while read -r tag; do
     case $tag in "$version" | "$before" | '<none>') continue ;; esac
-    if printf '%s\n' "$tag" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?'; then
+    if printf '%s\n' "$tag" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?'; then
       docker image rm "$repository:$tag" > /dev/null 2>&1 || true
     fi
   done
@@ -531,12 +534,17 @@ variable=$(inspect '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^VERS
 owner=$(inspect '{{.Config.User}}')
 chown "${owner:-65534:65534}" "$trigger"
 [ "$(inspect '{{.State.Running}}')" = true ] || fail "The updater container does not run. Start the app first (docker compose up -d)."
-docker exec "$container" updater host-watch "$project" ||
-  fail "The updater cannot take the host setup. Update compose.yaml to updater 0.2 or later, then run docker compose up -d."
+docker exec "$container" updater host-watch "$project" manual ||
+  fail "Update the running updater and run the host setup again."
 systemctl daemon-reload
 systemctl enable --now "$unit.path" > /dev/null 2>&1
 # A new updater container reads that the host watches it.
 "$deploy" "$project" updater
+
+if [ -z "$variable" ]; then
+  echo "Automatic updates of $project are off. Set VERSION_VARIABLE in the updater service and run the host setup again."
+  exit 0
+fi
 
 cat << EOF
 Automatic updates of $project are on.
@@ -545,13 +553,9 @@ Automatic updates of $project are on.
 - Each installation: journalctl -u $unit.service
 - Switch them off: sudo sh $0 remove
 EOF
-if [ -z "$variable" ]; then
-  echo "- compose.yaml sets no VERSION_VARIABLE: the updater follows the image tag, and the app cannot choose the channel."
+echo "- The server writes each version it installs to $variable in .env."
+if docker compose config --services 2> /dev/null | grep -x backup-agent > /dev/null; then
+  echo "- Before each installation, the server dumps the database to /var/backups/meldgrove-updater/$project and keeps the two newest dumps. UPDATE_BACKUP=off in .env switches this off."
 else
-  echo "- The server writes each version it installs to $variable in .env."
-  if docker compose config --services 2> /dev/null | grep -x backup-agent > /dev/null; then
-    echo "- Before each installation, the server dumps the database to /var/backups/meldgrove-updater/$project and keeps the two newest dumps. UPDATE_BACKUP=off in .env switches this off."
-  else
-    echo "- compose.yaml has no backup-agent service, so the server dumps no database before an installation."
-  fi
+  echo "- compose.yaml has no backup-agent service, so the server dumps no database before an installation."
 fi

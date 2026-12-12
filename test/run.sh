@@ -51,12 +51,12 @@ calls_at_least() { [ "$(calls)" -ge "$1" ]; }
 logged() { docker logs updater-test 2>&1 | grep "$1" > /dev/null; }
 # publish <n>: push a new image under the app's tag.
 publish() {
-  printf 'FROM %s\nLABEL test.revision=%s\n' "$image" "$1" | docker build --quiet --tag "$app" - > /dev/null
+  printf 'FROM %s\nLABEL test.revision=%s org.opencontainers.image.version=1.0.%s\n' "$image" "$1" "$1" | docker build --quiet --tag "$app" - > /dev/null
   docker push --quiet "$app" > /dev/null
 }
 # release <version>: push the app's image under a release tag as well.
 release() {
-  docker tag "$app" "${app%:*}:$1"
+  printf 'FROM %s\nLABEL org.opencontainers.image.version=%s\n' "$app" "$1" | docker build --quiet --tag "${app%:*}:$1" - > /dev/null
   docker push --quiet "${app%:*}:$1" > /dev/null
 }
 run() {
@@ -229,39 +229,28 @@ eventually 30 logged "is out, and the tag 0.2 does not reach it" || fail "no new
 stop_quickly
 pass "announces a release that the watched tag does not reach"
 
-# Without a deploy link, a host that ran the setup marks /trigger as watched.
-# The updater then leaves its request there instead of calling a link.
+# An older host deploys a moving tag. It must not receive new requests.
 docker run --rm "$image" host-setup | head -n 1 | grep -q '^#!/bin/sh' || fail "host-setup printed no script"
 pass "host-setup prints the setup script"
 chmod 0777 "$trigger"
 touch "$trigger/watched"
 run --env IMAGE="$app" --volume "$trigger:/trigger"
-eventually 15 logged "The host deploys: it watches /trigger" || fail "the updater did not see that the host watches"
+eventually 15 logged "run the current host setup again" || fail "no guidance for an older host"
 eventually 15 logged "Current image" || fail "the updater did not read the current image"
 publish 9
-eventually 15 test -e "$trigger/deploy" || fail "no request for the host after the tag moved"
-[ "$(cat "$trigger/deploy")" = "$(registry_digest)" ] || fail "the request names $(cat "$trigger/deploy"), not the new image"
-logged "Asking the host to deploy" || fail "the request was not logged"
-rm "$trigger/deploy"
-eventually 10 logged "The host deploys it now" || fail "the pickup was not logged"
 sleep 3
-[ ! -e "$trigger/deploy" ] || fail "asked the host again for the same image"
-pass "a moved tag leaves one request for the host"
-rm "$trigger/watched"
-publish 10
-eventually 15 logged "no host watches /trigger any more" || fail "a request without a watching host was not refused"
-[ ! -e "$trigger/deploy" ] || fail "left a request although no host watches"
+[ ! -e "$trigger/deploy" ] || fail "left a moving-tag request for an older host"
 stop_quickly
-pass "no request once the host stops watching"
+pass "an older host needs a refreshed setup"
 
-# A host setup of protocol 2: the updater picks versions by channel and asks
+# A host setup of protocol 2: the updater picks Stable releases and asks
 # the host to install the exact version; the host reports the result.
 rm -rf "${trigger:?}"/*
 printf 'protocol=2\nproject=app\n' > "$trigger/watched"
 publish 11
 release 2.0.0
 run --env IMAGE="${app%:*}:2.0.0" --env VERSION_VARIABLE=APP_TAG --volume "$trigger:/trigger"
-eventually 15 logged "Versions are chosen by the channel" || fail "the updater does not pin versions"
+eventually 15 logged "Only Stable releases install automatically" || fail "the updater does not pin versions"
 eventually 15 sh -c "docker exec updater-test updater status | jq -e '.installed == \"2.0.0\" and .available == null' > /dev/null" ||
   fail "unexpected status: $(api status)"
 release 2.0.1
@@ -280,14 +269,15 @@ sleep 3
 [ ! -e "$trigger/deploy" ] || fail "tried the failed version again"
 pass "asks the host for an exact version, reads its stages and result, and does not retry a failure"
 [ "$(api channel)" = stable ] || fail "the channel is not stable"
-api channel preview > /dev/null
-eventually 15 grep -sqx version=2.1.0-preview.1 "$trigger/deploy" || fail "no request for the preview"
-pass "the Preview channel installs previews"
+if api channel preview > /dev/null 2>&1; then fail "the old Preview channel was accepted"; fi
+release 2.0.2-rc.1
+release 2.0.2-main.1
 docker restart updater-test > /dev/null
-eventually 15 sh -c "docker exec updater-test updater status | jq -e '.channel == \"preview\" and .installing.version == \"2.1.0-preview.1\"' > /dev/null" ||
+eventually 15 sh -c "docker exec updater-test updater status | jq -e '.channel == \"stable\" and .available.failed != null and .installing == null' > /dev/null" ||
   fail "the restarted updater forgot its state: $(api status)"
+[ ! -e "$trigger/deploy" ] || fail "a nonstable release was requested"
 stop_quickly
-pass "keeps channel and installation over a restart"
+pass "only Stable releases install after a restart"
 
 # Signatures: two releases of the updater itself, copied from GHCR with their
 # attestations (their digests stay, so their signatures stay valid), and own

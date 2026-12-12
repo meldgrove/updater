@@ -336,7 +336,7 @@ func TestStableOffersTheSeriesAndFlagsANewSeries(t *testing.T) {
 	h.engine.start()
 	h.engine.check(context.Background())
 	s := h.status()
-	if s.Mode != "host" || s.Channel != "stable" || s.ChannelLocked != nil || *s.Installed != "0.2.0" {
+	if s.Mode != "host" || s.Channel != "stable" || s.ChannelLocked == nil || *s.Installed != "0.2.0" {
 		t.Fatalf("status = %+v", s)
 	}
 	if s.Available == nil || s.Available.Version != "0.2.2" || s.Available.Preview {
@@ -445,16 +445,16 @@ func TestManualInstallSkipsCooldownAndWindowAndTakesAttention(t *testing.T) {
 	if h.request() != nil {
 		t.Fatal("installed automatically")
 	}
-	if err := h.engine.manualInstall(context.Background(), "0.4.0"); err == nil || !strings.Contains(err.Error(), "not offered") {
+	if err := h.engine.manualInstall(context.Background(), selection{Version: "0.4.0"}); err == nil || !strings.Contains(err.Error(), "not offered") {
 		t.Fatalf("installing an unknown version: %v", err)
 	}
-	if err := h.engine.manualInstall(context.Background(), "0.3.0"); err != nil {
+	if err := h.engine.manualInstall(context.Background(), selection{Version: "0.3.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if v := h.request()["version"]; v != "0.3.0" {
 		t.Fatalf("request = %v", h.request())
 	}
-	if err := h.engine.manualInstall(context.Background(), "0.2.1"); err == nil || !strings.Contains(err.Error(), "is being installed") {
+	if err := h.engine.manualInstall(context.Background(), selection{Version: "0.2.1"}); err == nil || !strings.Contains(err.Error(), "is being installed") {
 		t.Fatalf("a second installation: %v", err)
 	}
 }
@@ -482,56 +482,38 @@ func TestWindowDefersAutomaticInstalls(t *testing.T) {
 	}
 }
 
-func TestPreviewChannel(t *testing.T) {
-	h := newHarness(t, map[string]string{"COOLDOWN": "3d"}, time.Time{})
-	h.registry.set("0.2.0", "0.2.1-preview.1", "0.2.1-preview.4")
+func TestRejectsPreviewChannel(t *testing.T) {
+	h := newHarness(t, nil, time.Time{})
+	h.registry.set("0.2.0", "0.2.1-preview.4")
 	h.watch(2)
 	h.engine.start()
-	h.engine.check(context.Background())
-	if s := h.status(); s.Available != nil {
-		t.Fatalf("stable offers a preview: %+v", s.Available)
-	}
-	handler := h.engine.Handler(context.Background())
 	go h.engine.serveRequests(t)
-	response := call(t, handler, "POST", "/v1/channel", `{"channel":"preview"}`)
-	if response.Code != http.StatusOK {
+	handler := h.engine.Handler(context.Background())
+	if response := call(t, handler, "POST", "/v1/channel", `{"channel":"preview"}`); response.Code != http.StatusConflict {
 		t.Fatalf("channel: %d %s", response.Code, response.Body)
 	}
-	var s Status
-	json.Unmarshal(response.Body.Bytes(), &s)
-	if s.Channel != "preview" || s.Available == nil || s.Available.Version != "0.2.1-preview.4" || !s.Available.Preview || s.Cooldown == nil {
-		t.Fatalf("status = %+v / %+v", s, s.Available)
+	if response := call(t, handler, "POST", "/v1/channel", `{"channel":"stable"}`); response.Code != http.StatusOK {
+		t.Fatalf("channel: %d %s", response.Code, response.Body)
 	}
-	if strings.Join(s.Available.Notes, "") != "feat: Previewed change" || s.Available.URL == nil || !strings.Contains(*s.Available.URL, "/compare/v0.2.0...") {
-		t.Errorf("preview notes %q url %v", s.Available.Notes, s.Available.URL)
-	}
-	// Previews install without the cooldown.
 	h.cycle()
-	if v := h.request()["version"]; v != "0.2.1-preview.4" {
-		t.Fatalf("request = %v", h.request())
+	if s := h.status(); s.Channel != "stable" || s.Available != nil || s.Attention != nil || s.Installing != nil {
+		t.Fatalf("status = %+v", s)
 	}
-	// Back on stable, a newer release installs; the preview never goes back.
-	os.Remove(filepath.Join(h.trigger, "deploy"))
-	h.engine.mu.Lock()
-	h.engine.state.Install = nil
-	h.engine.mu.Unlock()
-	h.engine.cfg.Tag = "0.2.1-preview.4"
-	h.engine.hostname = "container-2"
+}
+
+func TestInstalledPreviewStaysPinned(t *testing.T) {
+	h := newHarness(t, map[string]string{"IMAGE": "REGISTRY/meldgrove/app:0.2.1-preview.4"}, time.Time{})
+	h.registry.set("0.2.0", "0.2.1-preview.4", "0.2.1-preview.5")
+	h.watch(2)
 	h.engine.start()
-	if s := h.status(); s.Channel != "preview" || *s.Installed != "0.2.1-preview.4" {
-		t.Fatalf("after the deployment: %+v", s)
-	}
-	h.engine.mu.Lock()
-	h.engine.state.Channel = "stable"
-	h.engine.mu.Unlock()
-	h.engine.check(context.Background())
-	if s := h.status(); s.Available != nil {
-		t.Fatalf("stable offers an older release: %+v", s.Available)
+	h.cycle()
+	if s := h.status(); s.Channel != "stable" || *s.Installed != "0.2.1-preview.4" || s.Available != nil {
+		t.Fatalf("status = %+v", s)
 	}
 	h.registry.set("0.2.1")
-	h.engine.check(context.Background())
-	if s := h.status(); s.Available == nil || s.Available.Version != "0.2.1" {
-		t.Fatalf("stable after the release: %+v", s.Available)
+	h.cycle()
+	if s := h.status(); s.Installing != nil || s.Available == nil || s.Available.InstallsAt != nil {
+		t.Fatalf("compatibility unknown: %+v", s)
 	}
 }
 
@@ -584,7 +566,7 @@ func TestPlatformFollowsTheTag(t *testing.T) {
 	}
 }
 
-func TestPlatformInstallsPreviewsWithoutTheCooldown(t *testing.T) {
+func TestPlatformNeverInstallsPreviews(t *testing.T) {
 	calls := 0
 	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ }))
 	defer hook.Close()
@@ -595,11 +577,10 @@ func TestPlatformInstallsPreviewsWithoutTheCooldown(t *testing.T) {
 	h.cycle()
 	h.registry.point("preview", "0.2.1-preview.2")
 	h.cycle()
-	if calls != 1 {
-		t.Fatalf("deployments = %d, available = %+v", calls, h.status().Available)
-	}
-	if h.logged("It installs once") {
-		t.Error("the log says the preview waits for the cooldown")
+	h.clock = h.clock.Add(4 * 24 * time.Hour)
+	h.cycle()
+	if s := h.status(); calls != 0 || s.Channel != "stable" || s.Available != nil {
+		t.Fatalf("deployments = %d, status = %+v", calls, s)
 	}
 }
 
@@ -624,29 +605,23 @@ func TestAnInvalidDeployLinkStaysOutOfTheStatus(t *testing.T) {
 	}
 }
 
-func TestLegacyHostFollowsTheTag(t *testing.T) {
-	h := newHarness(t, map[string]string{"IMAGE": "REGISTRY/meldgrove/app:0.2"}, time.Time{})
-	h.registry.set("0.2.0", "0.2.1", "0.3.0")
-	h.registry.point("0.2", "0.2.0")
-	h.watch(1)
-	h.engine.start()
-	h.cycle()
-	h.registry.point("0.2", "0.2.1")
-	h.cycle()
-	request, _ := os.ReadFile(filepath.Join(h.trigger, "deploy"))
-	if strings.TrimSpace(string(request)) != digestOf("0.2.1") {
-		t.Fatalf("request = %q", request)
-	}
-	if s := h.status(); s.ChannelLocked == nil || s.Attention == nil || s.Attention.Version != "0.3.0" {
-		t.Fatalf("status = %+v", s)
-	}
-	if !h.logged("Release 0.3.0 is out, and the tag 0.2 does not reach it") {
-		t.Error("the newer series was not logged")
-	}
-	os.Remove(filepath.Join(h.trigger, "deploy"))
-	h.engine.pollHost()
-	if s := h.status(); s.Installing != nil || s.Last.Result != "accepted" {
-		t.Fatalf("after the host took it: %+v", s)
+func TestLegacyHostNeedsRefresh(t *testing.T) {
+	for _, tt := range []struct {
+		protocol int
+		variable string
+	}{{1, "APP_VERSION"}, {2, ""}} {
+		h := newHarness(t, map[string]string{"IMAGE": "REGISTRY/meldgrove/app:0.2", "VERSION_VARIABLE": tt.variable}, time.Time{})
+		h.registry.set("0.2.0", "0.2.1", "0.3.0")
+		h.registry.point("0.2", "0.2.0")
+		h.watch(tt.protocol)
+		h.engine.start()
+		h.cycle()
+		h.registry.point("0.2", "0.2.1")
+		h.cycle()
+		s := h.status()
+		if s.Mode != "off" || s.Automatic || s.Installing != nil || exists(h.engine.path("deploy")) || s.Available == nil || s.Available.InstallsAt != nil || s.Attention == nil || s.Attention.Version != "0.3.0" {
+			t.Fatalf("protocol %d: %+v", tt.protocol, s)
+		}
 	}
 }
 
@@ -676,7 +651,7 @@ func TestOffModeShowsUpdatesButInstallsNothing(t *testing.T) {
 	go h.engine.serveRequests(t)
 	h.cycle()
 	s := h.status()
-	if s.Mode != "off" || s.Automatic || s.Available == nil || s.Available.InstallsAt != nil || s.ChannelLocked != nil {
+	if s.Mode != "off" || s.Automatic || s.Available == nil || s.Available.InstallsAt != nil || s.ChannelLocked == nil {
 		t.Fatalf("status = %+v", s)
 	}
 	response := call(t, h.engine.Handler(context.Background()), "POST", "/v1/install", `{"version":"0.2.1"}`)
@@ -746,7 +721,7 @@ func TestAPIValidates(t *testing.T) {
 	}
 	var s map[string]any
 	json.Unmarshal(call(t, handler, "GET", "/v1/status", "").Body.Bytes(), &s)
-	for _, key := range []string{"updater", "mode", "channel", "channelLocked", "installed", "available", "attention", "installing", "last", "checking", "checkedAt", "error", "automatic", "cooldown", "window", "timezone", "apiToken"} {
+	for _, key := range []string{"updater", "mode", "channel", "channelLocked", "installed", "installedSource", "manualSources", "automaticBlocked", "main", "unstable", "available", "attention", "installing", "last", "checking", "checkedAt", "error", "automatic", "cooldown", "window", "timezone", "apiToken"} {
 		if _, ok := s[key]; !ok {
 			t.Errorf("status has no %s", key)
 		}

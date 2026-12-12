@@ -1,8 +1,8 @@
-// Meldgrove Updater: installs new releases (or previews) of a self-hosted app
+// Meldgrove Updater: installs new releases of a self-hosted app
 // that runs with Docker Compose. It reads the image registry, and installs
 // through the hosting platform's deploy link or the server's host setup. The
 // app shows its state and offers updates to its admins through a small HTTP
-// API. See README.md and docs/updates.md in meldgrove/meldgrove-master.
+// API. See README.md.
 package main
 
 import (
@@ -36,21 +36,22 @@ const usage = `Usage: updater [command]
   (none)            watch the image and install updates; serve the API
   check             print the digest the image tag points to now
   status            print the running updater's status
-  install VERSION   install an offered version now
+  install VERSION   install an offered Stable release now
+  install --source main|unstable VERSION DIGEST
+                    install one verified build by its exact digest
   install --unsigned VERSION
                     install it without checking its signature (only here,
                     never through the API)
   verify-image IMAGE[:TAG|@DIGEST] [--repo OWNER/NAME]
                     check that Meldgrove's release workflow signed the image
                     (for that repository); exit 0 when it did
-  channel [stable|preview]
-                    print the channel, or switch to it
+  channel [stable]  print the automatic channel (always stable)
   host-setup        print the setup script for a server without a platform
   healthcheck       exit 0 while the API answers
   version           print the updater's version
 The host setup's deploy script runs these in the container, so that it never
 writes into the volume itself:
-  host-watch PROJECT, host-unwatch, host-request,
+  host-watch PROJECT [manual], host-unwatch, host-request,
   host-report progress ID STAGE, host-report result ID VERSION RESULT [MESSAGE]`
 
 func main() {
@@ -79,6 +80,9 @@ func run(args []string) int {
 	case "status":
 		return client(http.MethodGet, "/v1/status", nil)
 	case "install":
+		if len(args) == 5 && args[1] == "--source" && (args[2] == "main" || args[2] == "unstable") {
+			return client(http.MethodPost, "/v1/install", selection{Version: args[3], Source: args[2], Digest: args[4]})
+		}
 		if len(args) == 3 && args[1] == "--unsigned" {
 			trigger := orDefault(os.Getenv("TRIGGER_DIR"), "/trigger")
 			if code := allowUnsigned(trigger, args[2]); code != 0 {
@@ -146,10 +150,14 @@ func serve(cfg Config, engine *Engine) int {
 	case "host":
 		logf("The host deploys: it watches %s.", cfg.Trigger)
 	default:
-		logf("Automatic updates are off: DEPLOY_HOOK_URL is empty, and no host watches %s. The app still shows new releases.", cfg.Trigger)
+		if watched, _, _ := engine.host(); watched {
+			logf("Automatic updates are off: set VERSION_VARIABLE and run the current host setup again.")
+		} else {
+			logf("Automatic updates are off: DEPLOY_HOOK_URL is empty, and no host watches %s. The app still shows new releases.", cfg.Trigger)
+		}
 	}
-	if locked := engine.channelLocked(); locked == "" {
-		logf("Versions are chosen by the channel set in the app, and the host writes them to %s.", cfg.VersionVariable)
+	if engine.pinned() {
+		logf("Only Stable releases install automatically. The host writes them to %s.", cfg.VersionVariable)
 	}
 
 	var server *http.Server
@@ -267,8 +275,11 @@ func hostCommand(trigger string, args []string) int {
 		}, text)
 	}
 	switch {
-	case args[0] == "host-watch" && len(args) == 2 && projectPattern.MatchString(args[1]):
+	case args[0] == "host-watch" && (len(args) == 2 || len(args) == 3 && args[2] == "manual") && projectPattern.MatchString(args[1]):
 		_ = os.Remove(path("deploy"))
+		if len(args) == 3 {
+			return write("watched", "protocol=2", "project="+args[1], "manual=1")
+		}
 		return write("watched", "protocol=2", "project="+args[1])
 	case args[0] == "host-unwatch" && len(args) == 1:
 		for _, name := range []string{"watched", "deploy", "progress", "result"} {
@@ -282,12 +293,29 @@ func hostCommand(trigger string, args []string) int {
 		if err != nil {
 			return 0
 		}
-		defer os.Remove(path("deploy"))
-		if !info.Mode().IsRegular() || info.Size() > 4096 {
+		// Record a rejection before removing the file. Otherwise startup
+		// cannot distinguish it from a request already taken by the host.
+		state := loadState(path("state.json"))
+		reject := func() int {
+			if i := state.Install; i != nil {
+				if code := write("cancelled", "id="+single(i.ID)); code != 0 {
+					return code
+				}
+			}
+			_ = os.Remove(path("deploy"))
 			return 0
+		}
+		if !info.Mode().IsRegular() || info.Size() > 4096 {
+			return reject()
 		}
 		data, err := os.ReadFile(path("deploy"))
 		if err != nil {
+			return 1
+		}
+		if !state.canHandOver(data) {
+			return reject()
+		}
+		if err := os.Remove(path("deploy")); err != nil {
 			return 1
 		}
 		fmt.Print(string(data))
@@ -315,7 +343,7 @@ var projectPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 // without the check of its signature (README.md, "Signatures"). Only a
 // command in the container writes it; the API cannot.
 func allowUnsigned(trigger, version string) int {
-	if version == "" || strings.ContainsAny(version, "\r\n= ") {
+	if v, ok := ParseVersion(version); !ok || v.IsPrerelease() {
 		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
