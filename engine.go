@@ -36,6 +36,7 @@ type Engine struct {
 	main, unstable *offer
 	checking       bool
 	checkedAt      time.Time
+	checkedChannel string // mode for which the current offers were evaluated
 	checkErr       string
 	versionsSeen   []Version // the registry's versions at the last check, newest first
 	wakeAt         time.Time // a ready update waits for the window to open
@@ -52,7 +53,8 @@ type Engine struct {
 type offer struct {
 	Update
 	version          *Version
-	compatibleDigest string     // signed Stable release containing the pinned build
+	compatibleDigest string     // checked digest containing the installed changes
+	upgradeBase      string     // signed operator-action marker on a development build
 	digest           string     // following a tag: the image it points to
 	released         *time.Time // the GitHub release date, which the cooldown counts from
 }
@@ -131,8 +133,6 @@ func (e *Engine) pinned() bool {
 	return !watched || protocol == 2
 }
 
-const stableOnly = "Only Stable releases install automatically."
-
 func (e *Engine) save() error {
 	err := e.state.save(e.path("state.json"))
 	if err != nil {
@@ -183,7 +183,11 @@ func (e *Engine) start() {
 			e.state.Install = nil
 		}
 	}
-	e.state.Channel = "stable"
+	switch e.state.Channel {
+	case "manual", "unstable", "main":
+	default:
+		e.state.Channel = "stable" // includes missing settings and retired Preview
+	}
 	if v, ok := ParseVersion(e.cfg.Tag); ok {
 		e.installed = &v
 		e.state.Installed = v.Text
@@ -253,8 +257,8 @@ func (e *Engine) nextCheck() time.Duration {
 	if e.checkErr != "" && wait > time.Minute {
 		wait = time.Minute
 	}
-	if e.available != nil && e.available.InstallsAt != nil && e.mode() != "off" {
-		if until := e.available.InstallsAt.Sub(e.now()); until > 0 && until < wait {
+	if o := e.preferredOffer(); o != nil && o.InstallsAt != nil && e.mode() != "off" {
+		if until := o.InstallsAt.Sub(e.now()); until > 0 && until < wait {
 			wait = until + time.Second
 		}
 	}
@@ -323,6 +327,10 @@ func (e *Engine) check(ctx context.Context) {
 	defer e.mu.Unlock()
 	e.checking = false
 	e.main, e.unstable = main, unstable
+	if e.available != nil {
+		e.available.InstallsAt = nil
+		e.available.Failed = optional(e.state.Failed[e.available.Version])
+	}
 	if err != nil {
 		if e.checkErr != err.Error() {
 			e.logf("%s", err.Error())
@@ -331,7 +339,19 @@ func (e *Engine) check(ctx context.Context) {
 		return
 	}
 	e.checkErr = ""
+	if o := e.preferredOffer(); o != nil && o.Failed == nil && e.mode() != "off" && e.canSchedule(o) {
+		at := e.readyAt(o)
+		if now := e.now(); at.Before(now) {
+			at = now
+		}
+		if e.cfg.Window != nil {
+			at = e.cfg.Window.NextOpen(at.In(e.cfg.Location))
+		}
+		at = at.UTC()
+		o.InstallsAt = &at
+	}
 	e.checkedAt = e.now()
+	e.checkedChannel = e.state.Channel
 	e.save()
 }
 
@@ -433,10 +453,9 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 	var available, attention *offer
 	if v, ok := Newest(inSeries); ok {
 		available = e.describe(ctx, v, *installed, all)
-		if installed.IsPrerelease() {
-			available.compatibleDigest = e.compatibleRelease(ctx, *installed, v)
+		if installed.IsPrerelease() || e.state.Channel == "unstable" {
+			available.compatibleDigest = e.compatibleDigest(ctx, *installed, available)
 		}
-		available.InstallsAt = e.installsAt(ctx, available)
 	}
 	if v, ok := Newest(newer); ok {
 		attention = e.describe(ctx, v, *installed, all)
@@ -510,8 +529,11 @@ func limitNotes(notes []string) ([]string, int) {
 
 // The cooldown starts at the release date or the first registry check
 // that saw the release. A moving tag always uses the first sighting.
-func (e *Engine) readyAt(ctx context.Context, o *offer) time.Time {
-	e.mu.Lock()
+// Called with the engine locked.
+func (e *Engine) readyAt(o *offer) time.Time {
+	if e.state.Channel != "stable" {
+		return e.now()
+	}
 	key := o.Version
 	if o.digest != "" {
 		key = o.digest
@@ -520,35 +542,11 @@ func (e *Engine) readyAt(ctx context.Context, o *offer) time.Time {
 	if e.state.Seen[key] == 0 {
 		seen = e.now()
 	}
-	e.mu.Unlock()
 	out := seen
 	if o.released != nil && e.pinned() {
 		out = *o.released
 	}
 	return out.Add(e.cfg.Cooldown)
-}
-
-// installsAt is when an update installs automatically; nil when it does not.
-func (e *Engine) installsAt(ctx context.Context, o *offer) *time.Time {
-	e.mu.Lock()
-	failed, hasFailed := e.state.Failed[o.Version]
-	e.mu.Unlock()
-	if hasFailed {
-		o.Failed = &failed
-		return nil
-	}
-	if e.mode() == "off" || !e.canSchedule(o) {
-		return nil
-	}
-	at := e.readyAt(ctx, o)
-	if now := e.now(); at.Before(now) {
-		at = now
-	}
-	if e.cfg.Window != nil {
-		at = e.cfg.Window.NextOpen(at.In(e.cfg.Location))
-	}
-	at = at.UTC()
-	return &at
 }
 
 // checkTag follows the image tag, as on a platform.
@@ -601,7 +599,6 @@ func (e *Engine) checkTag(ctx context.Context) error {
 		if v, ok := ParseVersion(info.Version); ok && !v.IsPrerelease() && v.Series() == installed.Series() && reachedBy(e.cfg.Tag, v) {
 			available = e.describe(ctx, v, *installed, all)
 			available.digest = latest
-			available.InstallsAt = e.installsAt(ctx, available)
 		}
 	}
 
@@ -650,17 +647,57 @@ func beyondTag(tag string, v Version) bool {
 	return false
 }
 
+// Only one offer is scheduled. A release always supersedes its own
+// candidate. The other offers remain available for an explicit install.
+// Called with the engine locked.
+func (e *Engine) preferredOffer() *offer {
+	switch e.state.Channel {
+	case "stable":
+		return e.available
+	case "main":
+		return e.main
+	case "unstable":
+		if e.available == nil {
+			return e.unstable
+		}
+		if rc := e.unstable; rc != nil && rc.Failed == nil && rc.version.Compare(*e.available.version) > 0 && e.canSchedule(rc) {
+			return rc
+		}
+		return e.available
+	}
+	return nil
+}
+
+// Called with the engine locked. Recheck host capabilities even when
+// the mode was saved before the host or deployment settings changed.
 func (e *Engine) canSchedule(o *offer) bool {
-	e.mu.Lock()
 	installed := e.installed
-	e.mu.Unlock()
-	if installed == nil || o.version == nil || o.version.IsPrerelease() || o.version.Series() != installed.Series() {
+	if installed == nil || o.version == nil || o.version.Series() != installed.Series() {
 		return false
 	}
-	if installed.IsPrerelease() {
-		return e.manualSources() && o.compatibleDigest != ""
+	if !installed.IsPrerelease() && !stableTag(e.cfg.Tag) {
+		return false
 	}
-	return stableTag(e.cfg.Tag)
+	switch e.state.Channel {
+	case "stable":
+		if o.version.IsPrerelease() {
+			return false
+		}
+		if !installed.IsPrerelease() {
+			return true
+		}
+	case "main":
+		if o.version.Kind != "main" {
+			return false
+		}
+	case "unstable":
+		if o.version.IsPrerelease() && o.version.Kind != "rc" {
+			return false
+		}
+	default:
+		return false
+	}
+	return e.manualSources() && o.compatibleDigest != ""
 }
 
 // autoInstall installs what is due (docs: "Automatic install").
@@ -670,20 +707,21 @@ func (e *Engine) autoInstall(ctx context.Context) {
 	}
 	e.mu.Lock()
 	busy := e.state.Install != nil
-	available := e.available
-	stale := e.checkErr != ""
+	available := e.preferredOffer()
+	stale := e.checkErr != "" || e.checkedChannel != e.state.Channel || available == nil || !e.canSchedule(available)
+	stable := e.state.Channel == "stable"
 	e.wakeAt = time.Time{}
 	e.mu.Unlock()
 	// Only from a check that just succeeded: an older offer may be gone.
-	if busy || available == nil || stale || !e.canSchedule(available) {
+	if busy || stale {
 		return
 	}
 	var due *offer
-	if e.pinned() && available.compatibleDigest == "" {
+	if stable && e.pinned() && available.compatibleDigest == "" {
 		due = e.dueVersion(ctx)
 	} else if available.InstallsAt != nil && !available.InstallsAt.After(e.now()) {
 		due = available
-	} else if available.InstallsAt != nil && e.cfg.Window != nil && !e.cfg.Window.Contains(e.now().In(e.cfg.Location)) && !e.readyAt(ctx, available).After(e.now()) {
+	} else if available.InstallsAt != nil && e.cfg.Window != nil && !e.cfg.Window.Contains(e.now().In(e.cfg.Location)) {
 		e.mu.Lock()
 		e.once("window "+available.Version, 24*time.Hour, "Waiting for the window that opens at %s.", e.cfg.Window.Text[:5])
 		e.wakeAt = e.cfg.Window.NextOpen(e.now().In(e.cfg.Location))
@@ -731,7 +769,9 @@ func (e *Engine) dueVersion(ctx context.Context) *offer {
 		if o.released == nil {
 			o = e.describe(ctx, v, *installed, all)
 		}
-		cooled := e.readyAt(ctx, o)
+		e.mu.Lock()
+		cooled := e.readyAt(o)
+		e.mu.Unlock()
 		ready := cooled
 		if e.cfg.Window != nil {
 			if ready.Before(now) {
@@ -768,7 +808,7 @@ func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 	if installing != nil {
 		return fmt.Errorf("%s is being installed.", installing.Version)
 	}
-	if o.version == nil || (!manual && !e.canSchedule(o)) || e.pinned() != (o.digest == "") {
+	if o.version == nil || e.pinned() != (o.digest == "") {
 		return errors.New("This update is not eligible. Check for updates again.")
 	}
 	// Before anything is asked of the platform or the server.
@@ -796,6 +836,9 @@ func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if !manual && (!e.canSchedule(o) || !e.cfg.Window.Contains(e.now().In(e.cfg.Location))) {
+		return errors.New("This update is outside the current update policy or maintenance window.")
+	}
 	if mode != e.mode() || e.pinned() != (o.digest == "") {
 		return errors.New("Update settings changed. Check for updates again.")
 	}
@@ -838,7 +881,10 @@ func (e *Engine) install(ctx context.Context, o *offer, manual bool) error {
 	case e.pinned():
 		// Saved before the request: if this container stops right after, the
 		// next one still knows which result to wait for.
-		e.state.Install = &Install{ID: id, Version: o.Version, Previous: previous, StartedAt: e.now(), Manual: manual, StableOnly: true, Digest: digest, Stage: "requested"}
+		e.state.Install = &Install{ID: id, Version: o.Version, Previous: previous, StartedAt: e.now(), Manual: manual, StableOnly: manual, Digest: digest, Stage: "requested"}
+		if !manual {
+			e.state.Install.AutoChannel = e.state.Channel
+		}
 		if err := e.save(); err != nil {
 			e.state.Install = nil
 			return fmt.Errorf("Cannot keep the state in %s, so nothing is installed: %v", e.cfg.Trigger, err)

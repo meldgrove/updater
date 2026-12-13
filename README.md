@@ -1,10 +1,10 @@
 # Meldgrove Updater
 
 The updater runs as a service in a self-hosted Meldgrove app's
-`compose.yaml`. Once an hour it checks the registry for Stable releases.
+`compose.yaml`. It checks the registry for updates hourly by default.
 On a Linux server a systemd unit handles the deployment. On a platform
-such as Coolify the updater calls the deploy link. The app's admins can
-check for releases and install them through the updater's API.
+such as Coolify the updater calls the deploy link. The app's superadmins
+choose the update mode and can start an installation from the app.
 
 ```text
 release ─► ghcr.io/meldgrove/app:0.2.1
@@ -12,7 +12,7 @@ updater: hourly, which versions are newer? ─► cooldown over, window open?
   ─► Server:  request in the volume /trigger ─► systemd unit: 0.2.1 into .env, pull,
               docker compose up --wait, back to the version before if it is not healthy
   ─► Coolify: POST deploy link ─► Coolify redeploys the image tag
-app (admins): update button, Updates settings ─► updater API on the Compose network
+app (superadmins): update button, Updates settings ─► updater API on the Compose network
 ```
 
 The updater needs no access to Docker: only to the registry, GitHub (release
@@ -21,18 +21,36 @@ link or its volume. It is one Go program and runs as `nobody`.
 
 ## Automatic updates
 
-Only final Stable releases (`X.Y.Z`) in the installed series install
-automatically. The cooldown (apps default to three days) and update
-window still apply. The updater skips unknown versions and development
-tags. An older host that can only follow a tag shows updates but cannot
-install them. Set `VERSION_VARIABLE` and run the current host setup again.
+Each installation remembers one choice in the updater volume. Superadmins
+can change it in the app's Updates settings. The command
+`docker compose exec updater updater channel` shows it. Add a mode after
+`channel` to change it. Saving a mode never installs an update.
 
-On upgrade, saved Preview settings become Stable. The updater cancels
-unclaimed automatic requests from older versions and checks again. It
-keeps tracking jobs that the host has already taken. Existing previews
-stay installed. Automatic updates pause on those builds. A deployment
-that follows `:preview` needs a switch to an appropriate Stable version
-in the deployment settings.
+- **Stable** (`stable`, default) installs final releases in the current
+  series after the cooldown. Apps default to three days.
+- **Unstable** (`unstable`) installs the newest eligible release candidate
+  or newer final release. Candidates may include experimental features.
+- **main** (`main`) follows signed development builds of the current
+  commit on `main` after CI passes. Use it for development.
+- **Manual only** (`manual`) still checks for updates. An installation
+  needs an explicit request, even after **Check now**.
+
+Unstable and main install at the next successful check without a cooldown.
+All automatic modes respect the configured installation window. No mode
+automatically installs an older version or moves to a new series.
+One-time installs leave the selected mode unchanged.
+
+The current [host setup](#debian-and-similar-systems) supports all four
+choices. [Coolify](#coolify) and older version-pinning hosts support only
+Stable and Manual. A deploy link can only redeploy its configured tag.
+If a host loses support for the selected mode, automatic updates pause
+until support returns or a superadmin changes the selection.
+
+A saved legacy Preview setting becomes Stable. The updater cancels
+unclaimed legacy automatic requests and keeps tracking jobs that the
+host has already taken. Existing previews stay installed. A deployment
+that follows `:preview` needs a switch to an appropriate version in its
+deployment settings.
 
 Meldgrove apps start a new series when a release needs manual steps: the next
 minor version below 1.0.0 (0.3 → 0.4), the next major version from 1.0.0
@@ -43,7 +61,7 @@ its own: take its steps, then install it from the app (or with
 
 ## One-time builds
 
-Admins can confirm a single experimental **Unstable** release or a
+Superadmins can confirm a single experimental **Unstable** release or a
 development build of **main**. Both may contain untested features. Review
 the changes, upgrade steps and recovery instructions before installing.
 The one-time choice leaves the automatic update setting unchanged.
@@ -68,11 +86,19 @@ the app's version variable in `.env`. Compose keeps the approved digest
 even if someone moves the version tag. A failed start restores the previous
 value, including its digest.
 
-To resume automatic updates after a development build, a newer Stable
-release in the same series must include the installed changes. The updater
-checks the installed digest, the signed release image, its GitHub tag
-and whether both commits match or GitHub confirms the installed commit
-is an ancestor of the release. The normal cooldown and window apply.
+Automatic Unstable and main updates, and the return to Stable after a
+development build, require signed images. The updater checks that the
+target commit equals or descends from the installed commit. It verifies
+the references again before requesting deployment. A development build
+must be pinned by version and digest.
+
+Automatic main installs also require the signed image index annotation
+`io.meldgrove.upgrade-base`. The value `none` means there are no new
+operator steps since the last final release. A full commit SHA marks
+the last change requiring operator action. That commit must already be
+included in the installed image. A missing or unverifiable marker leaves
+the build available for explicit review and a one-time installation.
+
 Unknown compatibility leaves the build pinned. When migrating a legacy
 Preview, record the exact installed version and digest before changing the
 deployment and pin both in the version variable. A floating tag alone
@@ -96,7 +122,7 @@ x-image: &image ghcr.io/example/app:${APP_VERSION_TAG:?}
 
 services:
   updater:
-    image: ghcr.io/meldgrove/updater:0.2
+    image: ghcr.io/meldgrove/updater:0.3
     restart: unless-stopped
     environment:
       IMAGE: *image
@@ -118,11 +144,11 @@ and `DEPLOY_HOOK_TOKEN` ([Coolify](#coolify)).
 
 | Setting | Meaning |
 | --- | --- |
-| `IMAGE` | The image reference the app runs, as in its `image:` line. A one-time build includes its version and full digest. |
+| `IMAGE` | The image reference the app runs, as in its `image:` line. Development builds include their version and full digest. |
 | `VERSION_VARIABLE` | The variable in `.env` that holds the app's version. On a server, the host setup writes each version it installs there. Without it, only a platform deploy link can install updates. |
 | `DEPLOY_HOOK_URL` | The platform's deploy link. Empty: the server installs, if its host setup watches `/trigger`; otherwise nothing installs. |
 | `DEPLOY_HOOK_TOKEN` | Bearer token for the deploy link, if the platform needs one. |
-| `COOLDOWN` | A Stable release installs once it has been out this long (from its GitHub release date, or from when the updater first saw it): `3d`, `12h`, `30m`, or seconds. Default `0`. |
+| `COOLDOWN` | In Stable mode, a release installs once it has been out this long (from its GitHub release date, or from when the updater first saw it): `3d`, `12h`, `30m`, or seconds. Default `0`. |
 | `WINDOW` | Install automatically only between two times of day, such as `02:00-05:00`, in the time zone `TZ`. Installs from the app ignore it. |
 | `TZ` | Time zone of `WINDOW`, such as `Europe/Berlin`. Default UTC. |
 | `REGISTRY_USERNAME`, `REGISTRY_PASSWORD` | Only for a private image: a user and a token that may read it. |
@@ -371,10 +397,11 @@ the check, run in the app's folder
 docker compose exec updater updater install --unsigned 0.2.5
 ```
 
-It counts for that Stable version, once. One-time builds and the return to Stable always require signatures. The API cannot do this, also not without
-`API_TOKEN`: only a shell on the server can. When the check wrongly refuses
-every version (a fault of the updater), update the updater itself; the
-server pulls the updater's image only during an installation, so an
+The exception applies once to the named Stable version. Development
+builds, automatic Unstable installs and the return to Stable always
+require signatures. Only a shell on the server can grant this exception.
+If the check wrongly refuses every version, update the updater itself.
+The server pulls its image only during an installation, so an
 updater that installs nothing would otherwise stay:
 
 ```sh
@@ -384,7 +411,7 @@ docker compose pull updater && docker compose up -d updater
 **Check one image** with the same policy; exit code 0 when it passes:
 
 ```sh
-docker run --rm ghcr.io/meldgrove/updater:0.2 verify-image ghcr.io/meldgrove/handbook:0.2.3 --repo meldgrove/handbook
+docker run --rm ghcr.io/meldgrove/updater:0.3 verify-image ghcr.io/meldgrove/handbook:0.2.3 --repo meldgrove/handbook
 # signed: ghcr.io/meldgrove/handbook:0.2.3 (sha256:22f0…) is 0.2.3, signed by Meldgrove's release workflow for meldgrove/handbook (…/release.yml@b021c42…).
 ```
 
@@ -420,19 +447,26 @@ Apps reach the updater at `http://updater:8080` on the Compose network. With
 `Authorization: Bearer <token>`; others get `401`. Give the app the same
 token. Without `API_TOKEN`, the API takes requests from anything that
 reaches it, and the updater says so in its log. Never publish its port. Only
-the app's admins see the update button, and the app checks that before it
-calls the API. The commands `updater status`, `install` and `channel` in the
-container send the token themselves. `apiToken` in the Status says whether
-the API requires the token, so the app can warn its admins while it does
-not.
+superadmins see the update button. Apps must enforce that role on the
+server for all four routes before calling the API. The commands
+`updater status`, `install` and `channel` in the container send the token
+themselves. `apiToken` in the Status says whether
+the API requires the token, so the app can warn superadmins when it is missing.
 
 | Request | Answer |
 | --- | --- |
 | `GET /v1/status` | `200` Status (no network calls) |
 | `POST /v1/check` | checks now (up to 30 s), then `200` Status |
 | `POST /v1/install` `{"version": "0.2.1"}` | `202` Status (within 8 s, also while a deploy link still answers); `409` when the version is not offered, an installation runs, or nothing can install |
-| `POST /v1/channel` `{"channel": "stable"}` | `200` Status for Stable, `409` for Preview |
+| `POST /v1/channel` `{"channel": "stable"}` | `200` Status after saving, `409` for an unsupported mode or while installing |
 | `GET /healthz` | `200 ok` |
+
+Offer only the values in `channels` when `channelLocked` is null. An empty
+list means no mode can be selected. Older updaters omit `channels` and
+cannot accept the new choices. Show the saved `channel` separately from
+the source of the installed image. A saved mode can be temporarily
+unavailable if the host setup changes. Only the selected automatic offer
+can have a scheduled `installsAt` time.
 
 For a one-time build, show the selected version, revision and warning,
 ask for confirmation, then send all three values from that exact offer.
@@ -457,11 +491,14 @@ Errors use `{"error": "<sentence for admins>"}`. The status includes the
 following fields even when a server cannot install one-time builds.
 
 ```ts
+type Channel = "stable" | "unstable" | "main" | "manual";
+
 type Status = {
-  updater: string;                        // e.g. "0.2.0"
+  updater: string;                        // version of the running updater
   mode: "host" | "platform" | "off";
-  channel: "stable";
-  channelLocked: string;                  // why the channel cannot be changed here
+  channel: Channel;
+  channels: Channel[];                   // [] while off
+  channelLocked: string | null;           // why the channel cannot be changed here
   installed: string | null;               // e.g. "0.2.0", "0.2.1-preview.3"
   installedSource: "stable" | "unstable" | "main" | null;
   canInstallAttention: boolean;          // this host can install an exact Stable release in a new series
@@ -478,8 +515,8 @@ type Status = {
   checking: boolean;
   checkedAt: string | null;
   error: string | null;                   // why the last check failed
-  automatic: boolean;                     // false while off
-  cooldown: string | null;                // COOLDOWN of Stable releases, e.g. "3d"
+  automatic: boolean;                     // false when off or in Manual mode
+  cooldown: string | null;                // Stable mode only, e.g. "3d"
   window: string | null;                  // e.g. "02:00-05:00"
   timezone: string;
   apiToken: boolean;                      // API_TOKEN is set: the API requires it
@@ -503,7 +540,6 @@ type Build = Update & {
   revision: string;                      // 40 hex digits
   publishedAt: string;                   // main build time, or prerelease date
   preview: true;
-  installsAt: null;
 };
 ```
 
@@ -516,10 +552,10 @@ containers of each deployment.
 The updater's log says what it does:
 
 ```text
-Updater 0.2.0 watches ghcr.io/meldgrove/logbook:0.2.3 every 3600s.
-A new release installs once it has been out for 3d.
+Updater 0.3.1 watches ghcr.io/meldgrove/logbook:0.2.3 every 3600s.
+On Stable, a release installs once it has been out for 3d.
 The host deploys: it watches /trigger.
-Only Stable releases install automatically. The host writes them to LOGBOOK_VERSION.
+The host writes the selected version to LOGBOOK_VERSION.
 Asking the host to install 0.2.4.
 0.2.4 is installed.
 ```
@@ -558,7 +594,7 @@ Asking the host to install 0.2.4.
 ```sh
 go test ./...            # unit tests (Go 1.27; or in docker run golang:1.27-alpine); signatures from testdata/
 test/run.sh              # end to end against a local registry (Docker)
-sudo test/host.sh        # the host setup with systemd: installs, rollbacks, Stable policy
+sudo test/host.sh        # the host setup with systemd: installs, rollbacks, update modes
 ```
 
 ## Releases
@@ -569,9 +605,9 @@ every Meldgrove project shares: patch, minor or major from the latest `vX.Y.Z`
 tag, an image for amd64 and arm64 as `X.Y.Z`, `X.Y`, from 1.0.0 also `X`, and
 `latest`, and a GitHub Release. Below 1.0.0, patch is for everything that
 operators need not act on, features included, and minor only for a release
-that operators must act on; label such a pull request `breaking`. Apps refer
-to `ghcr.io/meldgrove/updater:0.2`, so patch releases reach them with their
-next deploy.
+that operators must act on. Label such a pull request `breaking`. Apps
+that refer to `ghcr.io/meldgrove/updater:0.3` get patch releases with
+their next deploy.
 
 ## License
 

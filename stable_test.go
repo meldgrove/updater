@@ -39,12 +39,11 @@ func TestMigratePreview(t *testing.T) {
 	}
 }
 
-func TestAutomaticAlwaysUsesStable(t *testing.T) {
+func TestDefaultOnlyUsesStable(t *testing.T) {
 	h := newHarness(t, nil, time.Time{})
 	h.registry.set("0.2.0", "0.2.1", "0.2.2-preview.1", "0.2.2-main.1", "0.2.2-rc.1", "0.3.0")
 	h.watch(2)
 	h.engine.start()
-	h.engine.state.Channel = "preview"
 	h.cycle()
 	if got := h.request()["version"]; got != "0.2.1" {
 		t.Fatalf("got %q", got)

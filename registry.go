@@ -57,11 +57,12 @@ func NewRegistry(c Config) *Registry {
 
 // ImageInfo is what an image's index or config says about it.
 type ImageInfo struct {
-	Digest   string
-	Version  string // org.opencontainers.image.version
-	Revision string // org.opencontainers.image.revision
-	Created  string // org.opencontainers.image.created
-	Source   string // org.opencontainers.image.source
+	Digest      string
+	Version     string // org.opencontainers.image.version
+	Revision    string // org.opencontainers.image.revision
+	Created     string // org.opencontainers.image.created
+	Source      string // org.opencontainers.image.source
+	UpgradeBase string // io.meldgrove.upgrade-base on the signed index
 }
 
 // do sends a request, signed in with a token or basic credentials when the
@@ -350,11 +351,12 @@ func (r *Registry) Info(ctx context.Context, reference string) (ImageInfo, error
 		digest = reference
 	}
 	return ImageInfo{
-		Digest:   digest,
-		Version:  values["org.opencontainers.image.version"],
-		Revision: values["org.opencontainers.image.revision"],
-		Created:  values["org.opencontainers.image.created"],
-		Source:   values["org.opencontainers.image.source"],
+		Digest:      digest,
+		Version:     values["org.opencontainers.image.version"],
+		Revision:    values["org.opencontainers.image.revision"],
+		Created:     values["org.opencontainers.image.created"],
+		Source:      values["org.opencontainers.image.source"],
+		UpgradeBase: index.Annotations["io.meldgrove.upgrade-base"],
 	}, nil
 }
 

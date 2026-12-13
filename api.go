@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -18,6 +19,7 @@ type Status struct {
 	Updater             string      `json:"updater"`
 	Mode                string      `json:"mode"`
 	Channel             string      `json:"channel"`
+	Channels            []string    `json:"channels"`
 	ChannelLocked       *string     `json:"channelLocked"`
 	Installed           *string     `json:"installed"`
 	InstalledSource     *string     `json:"installedSource"`
@@ -98,22 +100,27 @@ func (e *Engine) Status() Status {
 	s := Status{
 		Updater:             orDefault(e.cfg.Version, "development"),
 		Mode:                mode,
-		Channel:             "stable",
+		Channel:             orDefault(e.state.Channel, "stable"),
 		ManualSources:       e.manualSources(),
 		CanInstallAttention: mode == "host" && e.pinned(),
 		AutomaticBlocked:    e.automaticBlocked(),
-		ChannelLocked:       optional(stableOnly),
 		Available:           publicUpdate(e.available),
 		Attention:           publicUpdate(e.attention),
 		Checking:            e.checking,
 		Error:               optional(e.checkErr),
-		Automatic:           mode != "off",
+		Automatic:           mode != "off" && e.state.Channel != "manual",
 		Window:              nil,
 		Timezone:            e.cfg.TimeZone,
 		APIToken:            e.cfg.APIToken != "",
 		Signature:           optional(e.signature),
 	}
-	s.Cooldown = optional(e.cfg.CooldownText)
+	s.Channels = channels(mode, s.ManualSources)
+	if len(s.Channels) == 0 {
+		s.ChannelLocked = optional("Set up a host or deploy link to enable installations.")
+	}
+	if s.Channel == "stable" {
+		s.Cooldown = optional(e.cfg.CooldownText)
+	}
 	if e.cfg.Window != nil {
 		s.Window = &e.cfg.Window.Text
 	}
@@ -207,20 +214,29 @@ func (e *Engine) Handler(ctx context.Context) http.Handler {
 		if !readJSON(w, r, &body) {
 			return
 		}
-		if body.Channel != "stable" {
-			status := http.StatusBadRequest
-			if body.Channel == "preview" {
-				status = http.StatusConflict
-			}
-			writeJSON(w, status, map[string]string{"error": stableOnly})
+		switch body.Channel {
+		case "stable", "unstable", "main", "manual":
+		case "preview":
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "Preview is retired. Choose a supported update mode."})
+			return
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown update mode."})
 			return
 		}
-		_, accepted, _ := do(e, r.Context(), 30*time.Second, func(ctx context.Context) bool {
-			e.check(ctx)
-			return true
+		failure, accepted, done := do(e, r.Context(), 30*time.Second, func(context.Context) error {
+			return e.setChannel(body.Channel)
 		})
-		if !accepted {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "The updater is busy. Try again in a minute."})
+		if !accepted || !done {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "The updater is busy. Check the update mode again."})
+			return
+		}
+		if failure != nil {
+			var known apiError
+			status := http.StatusInternalServerError
+			if errors.As(failure, &known) {
+				status = known.status
+			}
+			writeJSON(w, status, map[string]string{"error": failure.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, e.Status())
@@ -229,6 +245,48 @@ func (e *Engine) Handler(ctx context.Context) http.Handler {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Not found."})
 	})
 	return requireToken(e.cfg.APIToken, mux)
+}
+
+// Only digest-capable hosts can follow development builds. A deploy
+// hook follows the configured Stable tag, including for manual requests.
+func channels(mode string, canPin bool) []string {
+	if mode == "off" {
+		return []string{}
+	}
+	if mode == "host" && canPin {
+		return []string{"stable", "unstable", "main", "manual"}
+	}
+	return []string{"stable", "manual"}
+}
+
+// Serialized with checks and installations by Run. Saving a preference
+// never initiates an installation. The next check verifies fresh offers.
+func (e *Engine) setChannel(channel string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.state.Install != nil {
+		return apiError{http.StatusConflict, "Wait for the current installation to finish."}
+	}
+	if !slices.Contains(channels(e.mode(), e.manualSources()), channel) {
+		return apiError{http.StatusConflict, "This installation does not support the selected update mode."}
+	}
+	previous := e.state.Channel
+	if previous == channel {
+		return nil
+	}
+	e.state.Channel = channel
+	if err := e.save(); err != nil {
+		e.state.Channel = previous
+		return errors.New("Could not save the update mode.")
+	}
+	e.wakeAt = time.Time{}
+	e.checkedChannel = ""
+	for _, o := range []*offer{e.available, e.main, e.unstable} {
+		if o != nil {
+			o.InstallsAt = nil
+		}
+	}
+	return nil
 }
 
 // requireToken lets a request through only with the token as a bearer token

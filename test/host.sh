@@ -128,7 +128,7 @@ as_root sh updater-setup.sh > setup.log || fail "the setup failed: $(cat setup.l
 grep -q "Automatic updates of $project are on" setup.log || fail "the setup did not confirm: $(cat setup.log)"
 systemctl is-active --quiet "$unit.path" || fail "$unit.path is not active"
 eventually 15 logged "The host deploys: it watches /trigger" || fail "the updater did not switch to the host"
-eventually 15 logged "The host writes them to APP_TAG" || fail "the host did not enable version pinning"
+eventually 15 logged "The host writes the selected version to APP_TAG" || fail "the host did not enable version pinning"
 pass "the setup installs the systemd units, and the updater hands deployments to the host"
 
 publish 2
@@ -253,7 +253,7 @@ as_root sh updater-setup.sh > setup.log || fail "the setup of the pinned app fai
 grep -qx "# updater 0.1" /usr/local/lib/meldgrove-updater/deploy || fail "the setup replaced the deploy script of updater 0.1"
 as_root rm /usr/local/lib/meldgrove-updater/deploy
 grep -q "writes each version it installs to APP_TAG" setup.log || fail "the setup did not name the variable: $(cat setup.log)"
-eventually 20 status_has '.mode == "host" and .channelLocked != null and .manualSources and .installedSource == "stable" and .installed == "1.0.0"' || fail "unexpected status: $(status)"
+eventually 20 status_has '.mode == "host" and .channelLocked == null and .channels == ["stable","unstable","main","manual"] and .manualSources and .installedSource == "stable" and .installed == "1.0.0"' || fail "unexpected status: $(status)"
 pass "a host setup of protocol 2 lets the app choose versions"
 
 [ "$(agent_revision)" = agent-1 ] || fail "the backup agent runs $(agent_revision)"

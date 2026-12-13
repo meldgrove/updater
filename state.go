@@ -31,16 +31,17 @@ type State struct {
 
 // Install is an installation that runs.
 type Install struct {
-	ID         string    `json:"id"`
-	Version    string    `json:"version"`
-	Previous   string    `json:"previous,omitempty"`
-	StartedAt  time.Time `json:"startedAt"`
-	Manual     bool      `json:"manual"`
-	Stage      string    `json:"stage"`
-	Digest     string    `json:"digest,omitempty"`
-	StableOnly bool      `json:"stableOnly,omitempty"` // requests created under the Stable-only policy
-	Legacy     bool      `json:"legacy,omitempty"`     // a host setup of updater 0.1 reports no result
-	Published  bool      `json:"published,omitempty"`  // the request is written
+	ID          string    `json:"id"`
+	Version     string    `json:"version"`
+	Previous    string    `json:"previous,omitempty"`
+	StartedAt   time.Time `json:"startedAt"`
+	Manual      bool      `json:"manual"`
+	Stage       string    `json:"stage"`
+	Digest      string    `json:"digest,omitempty"`
+	StableOnly  bool      `json:"stableOnly,omitempty"`  // legacy Stable or explicitly approved manual job
+	AutoChannel string    `json:"autoChannel,omitempty"` // selected mode when scheduling an automatic request
+	Legacy      bool      `json:"legacy,omitempty"`      // a host setup of updater 0.1 reports no result
+	Published   bool      `json:"published,omitempty"`   // the request is written
 }
 
 // Last is the outcome of the last installation.
@@ -136,14 +137,28 @@ func (s State) pendingAllowed() bool {
 	if !ok || i.Legacy {
 		return false
 	}
+	if i.AutoChannel != "" {
+		if i.Manual || s.Channel != i.AutoChannel {
+			return false
+		}
+		switch i.AutoChannel {
+		case "stable":
+			return !v.IsPrerelease()
+		case "main":
+			return v.Kind == "main" && digestPattern.MatchString(i.Digest)
+		case "unstable":
+			return (v.Kind == "rc" || !v.IsPrerelease()) && digestPattern.MatchString(i.Digest)
+		}
+		return false
+	}
 	if v.IsPrerelease() {
 		return i.StableOnly && i.Manual && v.Kind != "preview" && digestPattern.MatchString(i.Digest)
 	}
 	return i.Manual || i.StableOnly && s.Channel == "stable"
 }
 
-// A one-time install must name its source and the exact approved digest.
-// Older hosts receive only Stable requests.
+// Protocol 2 calls the digest-pinned source field "manual". It identifies
+// the image format, independent of how this request was initiated.
 func (i Install) request() string {
 	data := "protocol=2\nid=" + i.ID + "\nversion=" + i.Version + "\n"
 	if i.Digest != "" {
@@ -162,7 +177,7 @@ func (s State) canHandOver(data []byte) bool {
 		return false
 	}
 	job := *s.Install
-	if job.Digest == "" {
+	if job.Digest == "" && job.AutoChannel == "" {
 		// Older Stable jobs did not save their checked digest.
 		// Preserve it only when the rest of the request matches exactly.
 		fields := parseFields(bytes.NewReader(data))
