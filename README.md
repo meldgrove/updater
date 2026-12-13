@@ -19,6 +19,49 @@ The updater needs no access to Docker: only to the registry, GitHub (release
 notes, commit and ancestry checks), Sigstore's TUF repository ([Signatures](#signatures)), and the deploy
 link or its volume. It is one Go program and runs as `nobody`.
 
+## Guided installation
+
+On Debian or Ubuntu with systemd, Docker Engine, Docker Compose 2.24 or
+later, Python 3.10+, curl and Git, use the launcher from a trusted app
+release. Run it in the app folder on the Docker host. For example, in
+the Hub checkout:
+
+```sh
+sudo ./meldgrove install hub
+sudo ./meldgrove check hub
+```
+
+The same commands take `crm`, `event`, `helpdesk`, `iam` or `backups`.
+The launcher downloads the two installer files from a fixed revision,
+checks both SHA-256 hashes and caches them under `/var/cache/meldgrove`.
+The launcher checks the hashes again on every run. Only use a trusted
+directory where other users cannot change the launcher or Compose files.
+
+- **Install** is for a new project with an empty database. A final release
+  tag at the checkout selects the image version. Without a tag, supply the
+  exact version matching these files at the prompt or with `--version`.
+  The prompts cover the domain, port, PostgreSQL and OpenID Connect.
+  The command writes a private `.env` with fresh secrets, starts the whole
+  stack, verifies and runs the [host setup](#debian-and-similar-systems),
+  and checks automatic Stable updates. It refuses to overwrite an existing
+  installation. Finish HTTPS, first superadmin access and backups using
+  the app guide. The installer never assigns roles.
+- **Check** reads the live service and the host watcher. It checks the
+  private port, an unauthenticated refusal, an authenticated request from
+  the app, the installed version and a successful release lookup. It
+  does not request an install or change the selected mode.
+- **Repair** an existing server installation with
+  `sudo ./meldgrove repair hub`. Use the original Compose directory and
+  project with the running version pinned in `.env`. Stop competing
+  deployment tools first. Repair can restart the web service and updater,
+  fill a missing updater token and enable the watcher. Keep the existing
+  trigger volume to retain the selected mode. A new volume starts on Stable.
+  If startup failed after saving `.env`, correct the reported problem,
+  start the stack with `docker compose up -d --wait`, then run repair.
+
+For a platform deploy hook, follow [Coolify](#coolify). For another
+installation method see [managing updates separately](#managing-updates-yourself).
+
 ## Automatic updates
 
 Each installation remembers one choice in the updater volume. Superadmins
@@ -590,6 +633,15 @@ Asking the host to install 0.2.4.
   the app's own image.
 
 ## Development
+
+The app launchers come from `installer/export.sh <reviewed commit>`.
+Run it in this repository, save its output as `meldgrove` in each app,
+make it executable and pin the same commit in the app CI checkout of
+this repository. Run `python3 -B -m unittest discover -s test` here.
+App CI runs `test/guided.py` on a disposable Linux runner with the app
+image, PostgreSQL, a local registry and systemd. The test removes its
+own updater container and checks that repair preserves Manual only.
+
 
 ```sh
 go test ./...            # unit tests (Go 1.27; or in docker run golang:1.27-alpine); signatures from testdata/
