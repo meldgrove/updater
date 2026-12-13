@@ -128,7 +128,7 @@ as_root sh updater-setup.sh > setup.log || fail "the setup failed: $(cat setup.l
 grep -q "Automatic updates of $project are on" setup.log || fail "the setup did not confirm: $(cat setup.log)"
 systemctl is-active --quiet "$unit.path" || fail "$unit.path is not active"
 eventually 15 logged "The host deploys: it watches /trigger" || fail "the updater did not switch to the host"
-eventually 15 logged "The host writes them to APP_TAG" || fail "the host did not enable version pinning"
+eventually 15 logged "The host writes the selected version to APP_TAG" || fail "the host did not enable version pinning"
 pass "the setup installs the systemd units, and the updater hands deployments to the host"
 
 publish 2
