@@ -1,0 +1,272 @@
+"""Install a standard Meldgrove Compose release or check its existing updater."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+if __package__:
+    from . import settings
+else:
+    import settings
+
+APPS = ("hub", "crm", "event", "helpdesk", "iam", "backups")
+ENV = Path(".env")
+# Review the host script before trusting another version to run as root.
+HOST_SETUP = "78a1beb5d5be84b5fd513fe29fc73079643857fb0c2a3d2a7507287d047f6e48"
+VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:rc|main)\.[1-9][0-9]*@sha256:[a-f0-9]{64})?"
+
+
+def run(*args, stdin="", error):
+    # Compose diagnostics and rendered configuration can contain secrets.
+    result = subprocess.run(args, input=stdin, capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(error)
+    return result.stdout
+
+
+def version_for_install(version):
+    if not version and Path(".git").exists():
+        tags = run("git", "tag", "--points-at", "HEAD", error="Cannot read the release tag.")
+        versions = [t[1:] for t in tags.splitlines() if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", t)]
+        if len(versions) == 1:
+            version = versions[0]
+    version = version or input("Exact image version matching these Compose files: ").strip()
+    if not re.fullmatch(VERSION, version):
+        raise ValueError("Use an exact release (X.Y.Z) or a development build pinned by digest.")
+    return version
+
+
+def new_env(app, version):
+    name = app.upper() + "_VERSION"
+    values = settings.collect(app)
+    values["UPDATER_TOKEN"] = secrets.token_hex(32)
+    return f"{name}={version}\n" + "".join(f"{key}='{value}'\n" for key, value in values.items())
+
+
+def with_token(text):
+    """Fill a missing or explicitly empty token. Keep all other bytes intact."""
+    assignments = list(re.finditer(r"(?m)^[ \t]*(?:export[ \t]+)?UPDATER_TOKEN[ \t]*[=:](.*)$", text))
+    if len(assignments) > 1:
+        raise ValueError("Keep only one UPDATER_TOKEN assignment in .env.")
+    line = "UPDATER_TOKEN='" + secrets.token_hex(32) + "'"
+    if not assignments:
+        return text + ("" if text.endswith("\n") else "\n") + line + "\n"
+    match = assignments[0]
+    if re.fullmatch(r"""\s*(?:''|"")?\s*(?:#.*)?""", match[1]):
+        return text[:match.start()] + line + text[match.end():]
+    return text
+
+
+def validate(config, app, service):
+    services = config["services"]
+    if "updater" not in services or service not in services:
+        raise ValueError("Use the full server compose.yaml for this app, including the updater.")
+    web, updater = services[service], services["updater"]
+    client, server = web.get("environment", {}), updater.get("environment", {})
+    if server.get("VERSION_VARIABLE") != app.upper() + "_VERSION" or not web.get("image") or server.get("IMAGE") != web["image"]:
+        raise ValueError("The updater must track this app's image and version variable.")
+    if not re.search(":" + VERSION + "$", web["image"]):
+        raise ValueError("Pin the exact running image version before enabling the host updater.")
+    if server.get("DEPLOY_HOOK_URL"):
+        raise ValueError("A platform deploy hook is configured. Use the platform's update settings.")
+    if updater.get("ports") or updater.get("network_mode") == "host":
+        raise ValueError("Keep the updater private. Remove its published ports or host networking.")
+    if not any(v["target"] == "/trigger" and v["type"] == "volume" and v.get("source")
+               for v in updater.get("volumes", [])):
+        raise ValueError("The updater needs a named volume at /trigger.")
+    if client.get("UPDATER_URL") != "http://updater:8080":
+        raise ValueError("Set UPDATER_URL to http://updater:8080 in the server configuration.")
+    token = client.get("UPDATER_TOKEN")
+    if not token or not token.strip() or server.get("API_TOKEN") != token:
+        raise ValueError("Configure one shared UPDATER_TOKEN for the app and updater.")
+
+
+@contextmanager
+def env_file(original, candidate):
+    if candidate == original:
+        yield ENV
+        return
+    with tempfile.NamedTemporaryFile(dir=".", mode="w", delete=False) as file:
+        path = Path(file.name)
+        try:
+            file.write(candidate)
+            file.flush()
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def prepare(app, service, action, original, candidate):
+    # Render before committing anything. Only a fresh install may create .env.
+    with env_file(original, candidate) as path:
+        rendered = run("docker", "compose", "--env-file", str(path), "config", "--format", "json",
+                       error="Cannot render Compose. Check the release files and required .env settings.")
+        config = json.loads(rendered)
+        validate(config, app, service)
+        project = config["name"]
+        label = "label=com.docker.compose.project=" + project
+        containers = run("docker", "ps", "-aq", "--filter", label, error="Cannot inspect the project.").split()
+        if action == "install":
+            volumes = run("docker", "volume", "ls", "-q", "--filter", label, error="Cannot inspect volumes.")
+            if containers or volumes or Path(f"/etc/systemd/system/meldgrove-updater-{project}.path").exists():
+                raise ValueError("This Compose project already exists. Restore its original settings first.")
+            os.link(path, ENV)
+        else:
+            if not containers:
+                raise ValueError("No existing project here. Check the directory and COMPOSE_PROJECT_NAME.")
+            objects = json.loads(run("docker", "inspect", *containers, error="Cannot inspect the app."))
+            for obj in objects:
+                labels = obj["Config"]["Labels"]
+                if labels.get("com.docker.compose.project.working_dir") != str(Path.cwd()):
+                    raise ValueError("Another directory owns this Compose project.")
+            if action == "repair":
+                guard_repair(objects, service, config)
+                if candidate != original:
+                    if ENV.read_bytes() != original.encode():
+                        raise ValueError("Settings changed during repair. Try again.")
+                    os.replace(path, ENV)
+    return project
+
+
+def guard_repair(objects, service, config):
+    unit = "meldgrove-updater-" + config["name"] + ".service"
+    state = run("systemctl", "show", "-p", "ActiveState", "--value", unit,
+                error="Cannot inspect the installation service.").strip()
+    if state not in ("inactive", "failed"):
+        raise ValueError("Wait for the current installation to finish before repair.")
+    for obj in objects:
+        labels = obj["Config"]["Labels"]
+        if labels.get("com.docker.compose.service") == service and obj["State"]["Running"]:
+            image = config["services"][service]["image"]
+            image_id = run("docker", "image", "inspect", "--format", "{{.Id}}", image,
+                           error="Restore the installed app image before repair.").strip()
+            if obj["Image"] != image_id:
+                raise ValueError("The local image differs from the running app. Restore the exact pin first.")
+            return
+    raise ValueError("Start the existing app with its original Compose files before repairing updates.")
+
+
+def start(action, service):
+    print("Starting the full stack…" if action == "install" else "Restoring the updater connection…", flush=True)
+    command = ["docker", "compose", "up", "-d", "--wait", "--wait-timeout", "300"]
+    if action == "repair":
+        command.extend(["--no-deps", "updater", service])
+    run(*command, error="Compose failed. Check docker compose ps -a and logs. Settings remain in .env.")
+    script = run("docker", "compose", "exec", "-T", "updater", "updater", "host-setup",
+                 error="Cannot read host setup. Check the updater image.")
+    if hashlib.sha256(script.encode()).hexdigest() != HOST_SETUP:
+        raise ValueError("Unrecognised host setup script. Check the updater and installer versions.")
+    run("sh", "-s", stdin=script, error="Host setup failed. Check systemd, Docker and the trigger volume.")
+
+
+# Test from the app's network and credentials, never from a published host port.
+PROBE = """
+const { UPDATER_URL: url, UPDATER_TOKEN: token, APP_VERSION: version } = process.env;
+function fail(message) { console.log(JSON.stringify({ problem: message })); process.exit(0); }
+if (url !== 'http://updater:8080' || !token) fail('The running app lacks the updater settings.');
+async function get(headers) {
+  return fetch(url + '/v1/status', { headers, redirect: 'error', signal: AbortSignal.timeout(3000) });
+}
+if ((await get({})).status !== 401) fail('The updater must require authentication.');
+const response = await get({ Authorization: 'Bearer ' + token });
+if (!response.ok) fail('The updater rejected the app request (HTTP ' + response.status + ').');
+const s = await response.json();
+if (!s.apiToken || s.mode !== 'host') fail('The updater has no authenticated host connection.');
+if (!version || version !== s.installed) fail('The app and updater versions disagree.');
+if (s.error) fail('Release lookup failed. Check registry access and updater logs.');
+if (!s.checkedAt) fail('No successful release check yet.');
+console.log(JSON.stringify({ version, channel: s.channel, automatic: s.automatic, checked: s.checkedAt }));
+"""
+
+
+def verify(project, service, action):
+    unit = f"meldgrove-updater-{project}.path"
+    for state in ("enabled", "active"):
+        run("systemctl", "is-" + state, "--quiet", unit, error=f"{unit} is not {state}.")
+    container = run("docker", "compose", "ps", "-q", "updater", error="Cannot find the updater.").strip()
+    if not container:
+        raise ValueError("The updater is not running.")
+    trigger = run("docker", "inspect", "-f",
+                  '{{range .Mounts}}{{if eq .Destination "/trigger"}}{{.Source}}{{end}}{{end}}',
+                  container, error="Cannot locate the updater volume.").strip()
+    if not trigger or f"PathExists={trigger}/deploy" not in Path("/etc/systemd/system", unit).read_text().splitlines():
+        raise ValueError("The host watcher does not monitor the updater volume.")
+    if run("docker", "port", container, error="Cannot check updater ports."):
+        raise ValueError("The running updater has a published port.")
+    deadline = time.monotonic() + (0 if action == "check" else 90)
+    while True:
+        try:
+            result = run("docker", "compose", "exec", "-T", service, "node", "--input-type=module", "-",
+                         stdin=PROBE, error="The running app cannot reach the updater. Check the Compose network.")
+            status = json.loads(result)
+            if "problem" in status:
+                raise ValueError(status["problem"])
+            break
+        except ValueError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+    if action == "install" and (status["channel"] != "stable" or not status["automatic"]):
+        raise ValueError("This fresh installation did not start on automatic Stable updates.")
+    print(f"App {status['version']} connected. Private API and host watcher verified.")
+    print(f"Update mode {status['channel']}. Last successful check {status['checked']}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["install", "repair", "check"])
+    parser.add_argument("app", choices=APPS)
+    parser.add_argument("--version", help="exact image version for a new installation")
+    args = parser.parse_args()
+    action, app = args.action, args.app
+    if args.version and action != "install":
+        parser.error("--version is for new installations only")
+    if os.geteuid() or not Path("/run/systemd/system").is_dir():
+        raise ValueError("Run as root on the Docker server with systemd.")
+    if not Path("compose.yaml").is_file() or ENV.is_symlink():
+        raise ValueError("Use the trusted app directory with compose.yaml and a regular .env.")
+    # Do not let an exported tag, project name or secret override the saved settings.
+    os.environ.clear()
+    os.environ.update(PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root")
+    os.umask(0o077)
+    directory = os.open(".", os.O_RDONLY)
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    service = "app" if app == "crm" else "web"
+    if action == "install":
+        if ENV.exists():
+            raise ValueError("Settings already exist. Use check or repair to keep this installation.")
+        print("New installation with automatic Stable updates. Use an empty database.")
+        original = None
+        candidate = new_env(app, version_for_install(args.version))
+    else:
+        if not ENV.is_file():
+            raise ValueError("No .env here. Restore the installation settings first.")
+        if ENV.stat().st_mode & 0o077:
+            raise ValueError("Protect the app credentials first with chmod 600 .env.")
+        original = ENV.read_bytes().decode()
+        candidate = with_token(original) if action == "repair" else original
+    project = prepare(app, service, action, original, candidate)
+    if action != "check":
+        start(action, service)
+    verify(project, service, action)
+    if action == "install":
+        print(settings.instructions(app))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Setup cancelled.")
+    except (ValueError, OSError) as error:
+        sys.exit(f"Setup incomplete. {error}")

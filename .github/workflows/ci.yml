@@ -26,6 +26,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Guided installation and launcher checks
+        run: |
+          python3 -B -m unittest discover -s test
+          shellcheck installer/export.sh
+          installer/export.sh | shellcheck -s sh -
+
       - name: Go format, vet and unit tests
         run: |
           unformatted=$(gofmt -l .)
