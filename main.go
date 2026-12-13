@@ -45,7 +45,8 @@ const usage = `Usage: updater [command]
   verify-image IMAGE[:TAG|@DIGEST] [--repo OWNER/NAME]
                     check that Meldgrove's release workflow signed the image
                     (for that repository); exit 0 when it did
-  channel [stable]  print the automatic channel (always stable)
+  channel [stable|unstable|main|manual]
+                    show or change the update mode
   host-setup        print the setup script for a server without a platform
   healthcheck       exit 0 while the API answers
   version           print the updater's version
@@ -103,6 +104,10 @@ func run(args []string) int {
 	case "verify-image":
 		return verifyImage(args[1:], os.Getenv, os.Stdout)
 	case "channel":
+		if len(args) > 2 {
+			fmt.Fprintln(os.Stderr, usage)
+			return 2
+		}
 		if len(args) == 1 {
 			return client(http.MethodGet, "/v1/status", nil, "channel")
 		}
@@ -139,7 +144,7 @@ func serve(cfg Config, engine *Engine) int {
 
 	logf("Updater %s watches %s every %ds.", orDefault(cfg.Version, "(no version)"), cfg.Image, int(cfg.Interval.Seconds()))
 	if cfg.Cooldown > 0 {
-		logf("A new release installs once it has been out for %s.", cfg.CooldownText)
+		logf("On Stable, a release installs once it has been out for %s.", cfg.CooldownText)
 	}
 	if cfg.Window != nil {
 		logf("New releases install only between %s and %s (time zone %s).", cfg.Window.Text[:5], cfg.Window.Text[6:], cfg.TimeZone)
@@ -157,7 +162,7 @@ func serve(cfg Config, engine *Engine) int {
 		}
 	}
 	if engine.pinned() {
-		logf("Only Stable releases install automatically. The host writes them to %s.", cfg.VersionVariable)
+		logf("The host writes the selected version to %s.", cfg.VersionVariable)
 	}
 
 	var server *http.Server

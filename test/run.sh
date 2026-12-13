@@ -250,7 +250,7 @@ printf 'protocol=2\nproject=app\n' > "$trigger/watched"
 publish 11
 release 2.0.0
 run --env IMAGE="${app%:*}:2.0.0" --env VERSION_VARIABLE=APP_TAG --volume "$trigger:/trigger"
-eventually 15 logged "Only Stable releases install automatically" || fail "the updater does not pin versions"
+eventually 15 logged "The host writes the selected version" || fail "the updater does not pin versions"
 eventually 15 sh -c "docker exec updater-test updater status | jq -e '.installed == \"2.0.0\" and .available == null' > /dev/null" ||
   fail "unexpected status: $(api status)"
 release 2.0.1
@@ -276,8 +276,17 @@ docker restart updater-test > /dev/null
 eventually 15 sh -c "docker exec updater-test updater status | jq -e '.channel == \"stable\" and .available.failed != null and .installing == null' > /dev/null" ||
   fail "the restarted updater forgot its state: $(api status)"
 [ ! -e "$trigger/deploy" ] || fail "a nonstable release was requested"
+pass "Stable skips release candidates and development builds after a restart"
+[ "$(api channel manual)" = manual ] || fail "could not choose manual installs"
+release 2.0.2
+docker restart updater-test > /dev/null
+eventually 15 sh -c "docker exec updater-test updater status | jq -e '.channel == \"manual\" and .automatic == false and .available.version == \"2.0.2\" and .available.installsAt == null' > /dev/null" ||
+  fail "the restarted updater forgot manual mode: $(api status)"
+[ ! -e "$trigger/deploy" ] || fail "manual mode installed without a click"
+api install 2.0.2 > /dev/null
+grep -qx version=2.0.2 "$trigger/deploy" || fail "manual installation failed"
 stop_quickly
-pass "only Stable releases install after a restart"
+pass "manual mode survives restarts and allows explicit installations"
 
 # Signatures: two releases of the updater itself, copied from GHCR with their
 # attestations (their digests stay, so their signatures stay valid), and own

@@ -336,7 +336,7 @@ func TestStableOffersTheSeriesAndFlagsANewSeries(t *testing.T) {
 	h.engine.start()
 	h.engine.check(context.Background())
 	s := h.status()
-	if s.Mode != "host" || s.Channel != "stable" || s.ChannelLocked == nil || *s.Installed != "0.2.0" {
+	if s.Mode != "host" || s.Channel != "stable" || s.ChannelLocked != nil || *s.Installed != "0.2.0" {
 		t.Fatalf("status = %+v", s)
 	}
 	if s.Available == nil || s.Available.Version != "0.2.2" || s.Available.Preview {
@@ -542,7 +542,7 @@ func TestPlatformFollowsTheTag(t *testing.T) {
 	h.engine.start()
 	h.cycle()
 	s := h.status()
-	if s.Mode != "platform" || s.ChannelLocked == nil || s.Available != nil || *s.Installed != "0.2.0" {
+	if s.Mode != "platform" || s.ChannelLocked != nil || s.Available != nil || *s.Installed != "0.2.0" {
 		t.Fatalf("status = %+v", s)
 	}
 	if len(calls) != 0 {
@@ -721,7 +721,7 @@ func TestAPIValidates(t *testing.T) {
 	}
 	var s map[string]any
 	json.Unmarshal(call(t, handler, "GET", "/v1/status", "").Body.Bytes(), &s)
-	for _, key := range []string{"updater", "mode", "channel", "channelLocked", "installed", "installedSource", "manualSources", "automaticBlocked", "main", "unstable", "available", "attention", "installing", "last", "checking", "checkedAt", "error", "automatic", "cooldown", "window", "timezone", "apiToken"} {
+	for _, key := range []string{"updater", "mode", "channel", "channels", "channelLocked", "installed", "installedSource", "manualSources", "automaticBlocked", "main", "unstable", "available", "attention", "installing", "last", "checking", "checkedAt", "error", "automatic", "cooldown", "window", "timezone", "apiToken"} {
 		if _, ok := s[key]; !ok {
 			t.Errorf("status has no %s", key)
 		}

@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// Only a host that can persist a digest in .env can accept a one-time
-// install. A protocol 2 host without this capability still handles Stable.
+// Only a host that can persist a digest in .env can install development
+// builds. Older protocol 2 hosts can still install Stable releases.
 func (e *Engine) manualSources() bool {
 	fields, ok := readFields(e.path("watched"))
 	return e.cfg.HookURL == "" && e.cfg.VersionVariable != "" && ok &&
@@ -19,6 +19,26 @@ const waitingForStable = "Automatic updates are paused until a signed Stable rel
 
 // Called with the engine locked.
 func (e *Engine) automaticBlocked() *string {
+	if e.state.Channel == "manual" {
+		return nil
+	}
+	if e.state.Channel == "main" || e.state.Channel == "unstable" {
+		if !e.manualSources() {
+			return optional("This update mode needs a server that can pin a verified digest. Choose Stable or Manual or refresh the host setup.")
+		}
+		if e.installed != nil {
+			if e.installed.IsPrerelease() && e.cfg.PinnedDigest == "" {
+				return optional("Pin the installed build by version and digest to enable automatic updates.")
+			}
+			if o := e.preferredOffer(); e.checkedChannel == e.state.Channel && o != nil && !e.canSchedule(o) {
+				if e.state.Channel == "main" {
+					return optional("Automatic updates paused. The main build needs upgrade steps or its compatibility could not be verified. Review the build before installing it manually.")
+				}
+				return optional("Automatic updates paused until a compatible signed release or release candidate is available in this series.")
+			}
+			return nil
+		}
+	}
 	if watched, protocol, _ := e.host(); watched && e.cfg.HookURL == "" && (protocol != 2 || e.cfg.VersionVariable == "") {
 		return optional("Set VERSION_VARIABLE and run the current host setup to enable updates.")
 	}
@@ -93,7 +113,7 @@ func (e *Engine) build(ctx context.Context, v Version, expected string) *offer {
 	if err != nil || created.IsZero() {
 		return nil
 	}
-	o := &offer{version: &v, Update: Update{Version: v.Text, Source: v.source(), Preview: true, Digest: info.Digest, Revision: info.Revision, PublishedAt: &created}}
+	o := &offer{version: &v, upgradeBase: info.UpgradeBase, Update: Update{Version: v.Text, Source: v.source(), Preview: true, Digest: info.Digest, Revision: info.Revision, PublishedAt: &created}}
 	switch v.Kind {
 	case "main":
 		if !e.atCommit(ctx, "main", info.Revision) {
@@ -129,7 +149,7 @@ func (e *Engine) findBuilds(ctx context.Context) (main, unstable *offer) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	e.mu.Lock()
-	installed, all := e.installed, e.versionsSeen
+	installed, all, channel := e.installed, e.versionsSeen, e.state.Channel
 	e.mu.Unlock()
 	if installed == nil {
 		return nil, nil
@@ -139,7 +159,9 @@ func (e *Engine) findBuilds(ctx context.Context) (main, unstable *offer) {
 		if v.Compare(*installed) <= 0 {
 			break
 		}
-		if v.Kind == "rc" && candidate == nil {
+		// An out-of-series candidate must not hide an eligible one.
+		if v.Kind == "rc" && (candidate == nil ||
+			channel == "unstable" && candidate.Series() != installed.Series() && v.Series() == installed.Series()) {
 			candidate = &v
 		}
 		if v.Kind == "main" && head == nil {
@@ -151,6 +173,11 @@ func (e *Engine) findBuilds(ctx context.Context) (main, unstable *offer) {
 	}
 	if head != nil {
 		main = e.build(ctx, *head, "")
+	}
+	for _, o := range []*offer{main, unstable} {
+		if o != nil && o.Source == channel && o.version.Series() == installed.Series() {
+			o.compatibleDigest = e.compatibleDigest(ctx, *installed, o)
+		}
 	}
 	if main != nil {
 		base := "v" + installed.Text
@@ -179,34 +206,51 @@ func (e *Engine) findBuilds(ctx context.Context) (main, unstable *offer) {
 	return main, unstable
 }
 
-// A larger version is insufficient to leave a development build. Require
-// the pinned image and the release to have signed revisions, then prove
-// ancestry against those immutable commit IDs. Unknown means stay pinned.
-func (e *Engine) compatibleRelease(ctx context.Context, installed, release Version) string {
-	if !e.manualSources() || e.cfg.PinnedDigest == "" || e.cfg.Tag != installed.Text || release.IsPrerelease() {
+// The two revisions must match or GitHub must confirm the earlier
+// commit is an ancestor. Never compare mutable tag names here.
+func (e *Engine) includes(ctx context.Context, revision, earlier string) bool {
+	if !revisionPattern.MatchString(earlier) || !revisionPattern.MatchString(revision) {
+		return false
+	}
+	if revision == earlier {
+		return true
+	}
+	var compare struct {
+		Status string `json:"status"`
+		Base   struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	path := "/repos/" + e.cfg.Repository + "/compare/" + earlier + "..." + revision
+	return e.github.get(ctx, path, &compare) == nil && compare.Status == "ahead" && compare.Base.SHA == earlier
+}
+
+// A larger version alone does not establish compatibility with a
+// development build. Require signed images and proven ancestry. A main
+// build must also prove no new operator steps are required.
+func (e *Engine) compatibleDigest(ctx context.Context, installed Version, target *offer) string {
+	if !e.manualSources() || (installed.IsPrerelease() && (e.cfg.PinnedDigest == "" || e.cfg.Tag != installed.Text)) {
 		return ""
 	}
 	before, ok := e.signedImage(ctx, installed, e.cfg.PinnedDigest)
-	if !ok {
+	if !ok || (!installed.IsPrerelease() && !e.atCommit(ctx, "v"+installed.Text, before.Revision)) {
 		return ""
 	}
-	after, ok := e.signedImage(ctx, release, "")
-	if !ok || !e.atCommit(ctx, "v"+release.Text, after.Revision) {
-		return ""
-	}
-	if before.Revision != after.Revision {
-		var compare struct {
-			Status string `json:"status"`
-			Base   struct {
-				SHA string `json:"sha"`
-			} `json:"merge_base_commit"`
-		}
-		path := "/repos/" + e.cfg.Repository + "/compare/" + before.Revision + "..." + after.Revision
-		if e.github.get(ctx, path, &compare) != nil || compare.Status != "ahead" || compare.Base.SHA != before.Revision {
+	digest, revision := target.Digest, target.Revision
+	if !target.version.IsPrerelease() {
+		after, ok := e.signedImage(ctx, *target.version, "")
+		if !ok || !e.atCommit(ctx, "v"+target.Version, after.Revision) {
 			return ""
 		}
+		digest, revision = after.Digest, after.Revision
 	}
-	return after.Digest
+	if target.version.Kind == "main" && target.upgradeBase != "none" && !e.includes(ctx, before.Revision, target.upgradeBase) {
+		return ""
+	}
+	if !e.includes(ctx, revision, before.Revision) {
+		return ""
+	}
+	return digest
 }
 
 // Called immediately before writing the request. The host receives the
@@ -216,14 +260,15 @@ func (e *Engine) installDigest(ctx context.Context, o *offer, manual bool) (stri
 	installed := e.installed
 	e.mu.Unlock()
 	if o.version.IsPrerelease() {
-		if !manual || !e.manualSources() {
-			return "", errors.New("This server cannot pin a one-time build. Run the current host setup.")
+		if !e.manualSources() {
+			return "", errors.New("This server cannot pin a development build. Run the current host setup.")
 		}
 		// Reject a changed tag before fetching metadata for any other image.
 		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		selected := e.build(ctx, *o.version, o.Digest)
-		if selected == nil || selected.Source != o.Source || selected.Digest != o.Digest || selected.Revision != o.Revision || !e.manualSources() {
+		if selected == nil || selected.Source != o.Source || selected.Digest != o.Digest || selected.Revision != o.Revision ||
+			(!manual && (installed == nil || e.compatibleDigest(ctx, *installed, selected) != o.Digest)) || !e.manualSources() {
 			e.mu.Lock()
 			if o == e.main {
 				e.main = nil
@@ -236,8 +281,8 @@ func (e *Engine) installDigest(ctx context.Context, o *offer, manual bool) (stri
 		}
 		return selected.Digest, nil
 	}
-	if installed != nil && installed.IsPrerelease() {
-		digest := e.compatibleRelease(ctx, *installed, *o.version)
+	if installed != nil && (installed.IsPrerelease() || !manual && e.state.Channel == "unstable") {
+		digest := e.compatibleDigest(ctx, *installed, o)
 		if digest == "" || (!manual && digest != o.compatibleDigest) {
 			e.mu.Lock()
 			if e.available == o {
