@@ -62,6 +62,30 @@ directory where other users cannot change the launcher or Compose files.
 For a platform deploy hook, follow [Coolify](#coolify). For another
 installation method see [managing updates separately](#managing-updates-yourself).
 
+### Disposable ZITADEL pilot
+
+Run the passkey walkthrough on a disposable Linux desktop with a fresh,
+trusted IAM checkout that includes the pilot and a launcher with the
+`pilot` command. Use Node.js 26, npm, OpenSSL, Python 3.10+, curl,
+Docker Compose and access to the local Docker Engine socket at
+`/var/run/docker.sock`. Run as a regular user in the IAM checkout.
+
+```sh
+(cd tests/browser && npm ci && ./node_modules/.bin/playwright install chromium)
+./meldgrove pilot iam --review
+```
+
+Press Enter at each pause. Finish within 15 minutes of the administrator
+signing in. Omit `--review` to run unattended. The launcher checks its
+installer files under `~/.cache/meldgrove`. The IAM runner starts a fresh
+Compose project with pinned ZITADEL and Login V2 images, loopback ports
+and empty databases. It checks enrollment, single sign-on, recovery and
+access removal with synthetic accounts and virtual passkeys. The runner
+tears down the project on exit.
+
+The pilot refuses an existing `.env` and ignores exported image overrides.
+It leaves the server installation, sign-in settings and host watcher alone.
+
 ## Automatic updates
 
 Each installation remembers one choice in the updater volume. Superadmins
