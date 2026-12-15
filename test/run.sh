@@ -89,7 +89,7 @@ expected=$(registry_digest)
 got=$(docker run --rm --network host --env IMAGE="$app" "$image" check)
 [ "$got" = "$expected" ] || fail "check printed '$got', the registry reports '$expected'"
 pass "check prints the digest of a local image"
-got=$(docker run --rm --env IMAGE=ghcr.io/meldgrove/reimbursements:latest "$image" check)
+got=$(docker run --rm --env IMAGE=ghcr.io/meldgrove/updater:latest "$image" check)
 [[ $got =~ ^sha256:[0-9a-f]{64}$ ]] || fail "check printed '$got' for a public GHCR image"
 pass "check signs in to GHCR anonymously"
 for name in alpine:3 docker.io/library/alpine:3; do
@@ -224,6 +224,7 @@ release 1.2.0
 run --env IMAGE="$app" --env "DEPLOY_HOOK_URL=$hook_url"
 eventually 15 logged "Release 1.2.0 is out, and the tag 1.0 does not reach it" || fail "1.2.0 was not announced for the tag 1.0"
 stop_quickly
+# This frozen pre-rename series has newer releases under the same image name.
 run --env IMAGE=ghcr.io/meldgrove/reimbursements:0.2 --env "DEPLOY_HOOK_URL=$hook_url"
 eventually 30 logged "is out, and the tag 0.2 does not reach it" || fail "no newer release was announced for a GHCR image"
 stop_quickly
@@ -346,8 +347,8 @@ pass "the server's operator installs a version without the check, with install -
 verify() { docker run --rm --network host "$image" verify-image "$@"; }
 answer=$(verify "$signed:0.2.4" --repo meldgrove/updater) || fail "verify-image did not pass a signed image: $answer"
 [[ $answer == "signed: $signed:0.2.4 ($digest) is 0.2.4, signed by Meldgrove's release workflow for meldgrove/updater "* ]] || fail "verify-image said: $answer"
-answer=$(verify "$signed:0.2.4" --repo meldgrove/backups) && fail "verify-image passed another repository"
-[[ $answer == "not valid: $signed:0.2.4 ($digest): its signature is not from Meldgrove's release workflow for meldgrove/backups "* ]] || fail "verify-image said: $answer"
+answer=$(verify "$signed:0.2.4" --repo meldgrove/backup) && fail "verify-image passed another repository"
+[[ $answer == "not valid: $signed:0.2.4 ($digest): its signature is not from Meldgrove's release workflow for meldgrove/backup "* ]] || fail "verify-image said: $answer"
 answer=$(verify "$signed:0.2.5") && fail "verify-image passed an own build"
 [[ $answer == "not signed: $signed:0.2.5 "* ]] || fail "verify-image said: $answer"
 code=0

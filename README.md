@@ -31,7 +31,7 @@ sudo ./meldgrove install hub
 sudo ./meldgrove check hub
 ```
 
-The same commands take `crm`, `event`, `helpdesk`, `iam` or `backups`.
+The same commands take `crm`, `event`, `helpdesk`, `iam` or `backup`.
 The launcher downloads the two installer files from a fixed revision,
 checks both SHA-256 hashes and caches them under `/var/cache/meldgrove`.
 The launcher checks the hashes again on every run. Only use a trusted

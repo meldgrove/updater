@@ -19,7 +19,7 @@ if __package__:
 else:
     import settings
 
-APPS = ("hub", "crm", "event", "helpdesk", "iam", "backups")
+APPS = ("hub", "crm", "event", "helpdesk", "iam", "backup")
 ENV = Path(".env")
 # Review the host script before trusting another version to run as root.
 HOST_SETUP = "78a1beb5d5be84b5fd513fe29fc73079643857fb0c2a3d2a7507287d047f6e48"
