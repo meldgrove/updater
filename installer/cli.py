@@ -222,13 +222,45 @@ def verify(project, service, action):
     print(f"Update mode {status['channel']}. Last successful check {status['checked']}.")
 
 
+def pilot(review):
+    """Run the trusted IAM checkout's disposable ZITADEL test as the desktop user."""
+    if os.geteuid() == 0:
+        raise ValueError("Run the pilot without sudo.")
+    folder = Path("tests/browser/zitadel")
+    if any(os.path.lexists(path) for path in (ENV, folder / ".env")):
+        raise ValueError("Settings already exist. Use a fresh IAM checkout for the pilot.")
+    runner = folder / "pilot.mjs"
+    for path in (runner, folder / "compose.yaml"):
+        if not path.is_file() or path.resolve() != Path.cwd() / path:
+            raise ValueError("Use a trusted IAM checkout with the bundled ZITADEL pilot.")
+    if review and not sys.stdin.isatty():
+        raise ValueError("Use a desktop terminal for --review.")
+
+    # Keep browser settings. No inherited deployment secrets, remote Docker
+    # context, Compose project, image overrides or Node preload options.
+    keep = ("PATH", "HOME", "TMPDIR", "LANG", "CHROME", "PLAYWRIGHT_BROWSERS_PATH",
+            "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
+    env = {key: os.environ[key] for key in keep if key in os.environ}
+    env.update(DOCKER_HOST="unix:///var/run/docker.sock", BUILDX_BUILDER="default")
+    print("Starting the disposable ZITADEL pilot with synthetic users and virtual passkeys.", flush=True)
+    # The runner owns teardown and must receive interrupts directly.
+    os.execvpe("node", ["node", str(runner)] + (["--review"] if review else []), env)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["install", "repair", "check"])
+    parser.add_argument("action", choices=["install", "repair", "check", "pilot"])
     parser.add_argument("app", choices=APPS)
     parser.add_argument("--version", help="exact image version for a new installation")
+    parser.add_argument("--review", action="store_true", help="pause during the local ZITADEL pilot")
     args = parser.parse_args()
     action, app = args.action, args.app
+    if action == "pilot":
+        if app != "iam" or args.version is not None:
+            parser.error("Use pilot iam [--review] in a fresh IAM checkout")
+        return pilot(args.review)
+    if args.review:
+        parser.error("--review is for pilot iam only")
     if args.version and action != "install":
         parser.error("--version is for new installations only")
     if os.geteuid() or not Path("/run/systemd/system").is_dir():

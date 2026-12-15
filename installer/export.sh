@@ -14,9 +14,14 @@ cli=$(digest cli.py)
 settings=$(digest settings.py)
 EOF
 cat <<'EOF'
-if [ "$(id -u)" != 0 ]; then echo "Run the installer as root on the server." >&2; exit 1; fi
 umask 077
-cache="/var/cache/meldgrove/$revision"
+if [ "${1:-}" = pilot ]; then
+  if [ "$(id -u)" = 0 ]; then echo "Run the pilot without sudo." >&2; exit 1; fi
+  cache="$HOME/.cache/meldgrove/$revision"
+else
+  if [ "$(id -u)" != 0 ]; then echo "Run the installer as root on the server." >&2; exit 1; fi
+  cache="/var/cache/meldgrove/$revision"
+fi
 mkdir -p "$cache"
 fetch() {
   path="$cache/$1"

@@ -67,3 +67,68 @@ class InstallerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unrecognised"):
                 cli.start("install", "web")
         self.assertEqual(run.call_count, 2)
+
+
+class PilotTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(folder.name)
+        self.pilot = Path("tests/browser/zitadel")
+        self.pilot.mkdir(parents=True)
+        for name in ("pilot.mjs", "compose.yaml"):
+            (self.pilot / name).touch()
+
+    def test_pilot_executes_only_local_runner(self):
+        inherited = {
+            "PATH": "/usr/bin", "HOME": "/home/test", "DISPLAY": ":1",
+            "DATABASE_URL": "private", "OIDC_CLIENT_SECRET": "private",
+            "DOCKER_HOST": "ssh://example.invalid", "DOCKER_CONTEXT": "remote",
+            "COMPOSE_PROJECT_NAME": "existing", "COMPOSE_FILE": "compose.yaml",
+            "PILOT_HUB": "other", "PILOT_IAM": "other", "NODE_OPTIONS": "--inspect",
+        }
+        for options in ([], ["--review"]):
+            with (
+                self.subTest(options=options),
+                patch.dict(os.environ, inherited, clear=True),
+                patch("sys.argv", ["meldgrove", "pilot", "iam", *options]),
+                patch("sys.stdin.isatty", return_value=True),
+                patch("os.geteuid", return_value=1000),
+                patch("os.execvpe") as launch,
+            ):
+                cli.main()
+                launch.assert_called_once_with("node", ["node", str(self.pilot / "pilot.mjs"), *options], {
+                    "PATH": "/usr/bin", "HOME": "/home/test", "DISPLAY": ":1",
+                    "DOCKER_HOST": "unix:///var/run/docker.sock", "BUILDX_BUILDER": "default",
+                })
+                self.assertFalse(Path(".env").exists())
+
+    def test_pilot_rejects_root_existing_settings_and_symlinks(self):
+        with patch("os.execvpe") as launch:
+            with patch("os.geteuid", return_value=0), self.assertRaisesRegex(ValueError, "sudo"):
+                cli.pilot(False)
+            with patch("os.geteuid", return_value=1000):
+                for env in (Path(".env"), self.pilot / ".env"):
+                    env.write_text("unchanged")
+                    with self.assertRaisesRegex(ValueError, "Settings already exist"):
+                        cli.pilot(False)
+                    self.assertEqual(env.read_text(), "unchanged")
+                    env.unlink()
+                runner = self.pilot / "pilot.mjs"
+                runner.unlink()
+                runner.symlink_to("compose.yaml")
+                with self.assertRaisesRegex(ValueError, "trusted IAM checkout"):
+                    cli.pilot(False)
+            launch.assert_not_called()
+
+    def test_pilot_does_not_change_the_other_commands(self):
+        for args in (["install", "iam", "--review"], ["pilot", "hub"], ["pilot", "iam", "--version", "1.0.0"]):
+            with (
+                self.subTest(args=args),
+                patch("sys.argv", ["meldgrove", *args]),
+                patch("sys.stderr"),
+                self.assertRaises(SystemExit) as result,
+            ):
+                cli.main()
+            self.assertEqual(result.exception.code, 2)
