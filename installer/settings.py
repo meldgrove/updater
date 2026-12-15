@@ -14,7 +14,7 @@ _ACCESS = {
     "event": "Use the staff command in docs/deployment.md. Set up mail before opening registration.",
     "helpdesk": "Review a local staff mapping as described in docs/identity-and-access.md.",
     "iam": "Review a local staff mapping as described in docs/authentication.md.",
-    "backups": "Review a local administrator mapping as described in docs/configuration.md.",
+    "backup": "Review a local administrator mapping as described in docs/configuration.md.",
 }
 
 

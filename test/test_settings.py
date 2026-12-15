@@ -25,7 +25,7 @@ def fixture(app, port=""):
 
 class SettingsTest(unittest.TestCase):
     def test_bundled_setup(self):
-        for app in ("hub", "crm", "event", "helpdesk", "iam", "backups"):
+        for app in ("hub", "crm", "event", "helpdesk", "iam", "backup"):
             with self.subTest(app=app), fixture(app), redirect_stdout(io.StringIO()) as out:
                 env = settings.collect(app)
                 origin = f"https://{app}.example.invalid"
