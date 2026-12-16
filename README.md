@@ -62,6 +62,40 @@ directory where other users cannot change the launcher or Compose files.
 For a platform deploy hook, follow [Coolify](#coolify). For another
 installation method see [managing updates separately](#managing-updates-yourself).
 
+### Bundled IAM with ZITADEL
+
+For a new installation with its own sign-in service, follow the bundled
+installation guide in the matching IAM release. Use its trusted checkout
+without an existing `.env`. Run as a regular user with access to the local
+Docker Engine at `/var/run/docker.sock`. This access grants control of the
+host. Use a private account and protect the checkout from other writers.
+
+Prepare the IAM configuration JSON with the first administrator email,
+the six app origins, the sign-in origin, the pinned IAM version and two
+free loopback ports. Choose a new state directory outside the checkout.
+Its parent must already exist. Use paths without symbolic links.
+
+```sh
+./meldgrove bundled iam install "$HOME/iam-state" "$HOME/iam-config.json"
+# Configure HTTPS for IAM and sign-in, then use a private terminal.
+./meldgrove bundled iam first "$HOME/iam-state"
+```
+
+The installer creates private state containing credentials. Protect it
+and follow the IAM backup and recovery guide. Keep the enrollment code
+out of logs. Run these commands from the same checkout as needed.
+
+```sh
+./meldgrove bundled iam start "$HOME/iam-state"
+./meldgrove bundled iam rotate "$HOME/iam-state"
+```
+
+`start` starts the existing installation. `rotate` renews service credentials
+and briefly stops sign-in. Schedule rotation before the credentials expire.
+The launcher checks the pinned installer files under `~/.cache/meldgrove`
+and runs the IAM release's installer with a clean environment. This path
+leaves the systemd updater and existing app installations alone.
+
 ### Disposable ZITADEL pilot
 
 Run the passkey walkthrough on a disposable Linux desktop with a fresh,
