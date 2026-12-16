@@ -273,7 +273,7 @@ class GuidedSignInTest(unittest.TestCase):
             target = {"issuer": "https://login.example.invalid", "app": origin, "bundled": {"appOrigin": origin}}
             dry = {"checksum": "a" * 64, "first": {"subject": "121", "target": target}} if app == "hub" else {
                 "review": "b" * 64, "target": target, "first": "121"}
-            answers = ["121"] if app == "hub" else ["121", "Admin", "admin@example.invalid"]
+            answers = ["121"] if app == "hub" else ["121", "O'Brien", "admin@example.invalid"]
             for answer in (domain, "unrelated.example.invalid"):
                 with (patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
                       patch("builtins.input", side_effect=answers+[answer]),
@@ -287,6 +287,16 @@ class GuidedSignInTest(unittest.TestCase):
                         self.assertEqual(run.call_count, 2)
                         self.assertEqual(run.call_args.args[-1], dry.get("review",dry.get("checksum")))
                         self.assertEqual(run.call_args.kwargs["stdin"],run.call_args_list[0].kwargs["stdin"])
+                        if app == "crm":
+                            self.assertEqual(cli.json.loads(run.call_args.kwargs["stdin"])["name"], "O'Brien")
+
+    def test_malformed_first_admin_response_never_applies(self):
+        for result in ("{}", "null", "[]", "not-json", '{"checksum":null,"first":{"subject":"121","target":{}}}'):
+            with (patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                  patch("builtins.input", side_effect=["121"]), patch.object(cli, "run", return_value=result) as run):
+                with self.assertRaisesRegex(ValueError, "Check IAM approval"):
+                    cli.first_admin("hub", "web")
+                run.assert_called_once()
 
     def test_private_app_handoff(self):
         with tempfile.TemporaryDirectory() as root:

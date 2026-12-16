@@ -69,6 +69,9 @@ def _url(value: str, *, database: bool = False) -> str:
     raise ValueError("Enter the HTTPS issuer URL without credentials, query or fragment.")
 
 
+BUNDLED_ORIGIN = r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
+
+
 def read_client(app, path, origin):
     """Treat the handoff as data, never a shell or Compose program."""
     problem = "Use the private, unmodified file for this app from the IAM installer."
@@ -93,8 +96,7 @@ def read_client(app, path, origin):
         expected.update(IAM_NATIVE="1")
     else:
         raise ValueError(problem)
-    host = r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
-    fields = {"OIDC_ISSUER": host, "IAM_ORIGIN": host, "OIDC_CLIENT_ID": r"[0-9]{1,32}",
+    fields = {"OIDC_ISSUER": BUNDLED_ORIGIN, "IAM_ORIGIN": BUNDLED_ORIGIN, "OIDC_CLIENT_ID": r"[0-9]{1,32}",
               "OIDC_CLIENT_SECRET": r"[A-Za-z0-9._~-]{24,}", "IAM_ZITADEL_TOKEN": r"[a-f0-9]{64}"}
     if (set(values) != set(fields) | set(expected)
             or any(values[k] != v for k, v in expected.items())

@@ -341,18 +341,28 @@ def first_admin(app, service):
         raise ValueError("Check the verified IAM subject.")
     account = {"subject": subject}
     if not hub:
-        account.update(name=settings._ask("Display name"), email=settings._ask("Account email"))
+        # These fields go to CRM as JSON on stdin. Names may contain apostrophes.
+        account.update(name=input("Display name > "), email=input("Account email > "))
+        if any(not v.isprintable() or not v.strip() or v != v.strip() for v in account.values()):
+            raise ValueError("Enter a name and email without surrounding spaces.")
     body = json.dumps(account)
     problem = ("Check IAM approval and protected recovery. " +
                ("Attempt Hub sign-in once first." if hub else "Use an empty CRM."))
-    review = json.loads(run(*command, stdin=body, error=problem))
-    checksum = review["checksum" if hub else "review"]
-    target = review["first"]["target"] if hub else review["target"]
-    origin = target["app"] if hub else target["bundled"]["appOrigin"]
-    if (not re.fullmatch(r"[a-f0-9]{64}", checksum)
-            or (review["first"]["subject"] if hub else review["first"]) != subject):
-        raise ValueError(problem)
-    print(f"First superadmin for {origin} via {target['issuer']}, subject {subject}.")
+    response = run(*command, stdin=body, error=problem)
+    try:
+        review = json.loads(response)
+        checksum = review["checksum" if hub else "review"]
+        target = review["first"]["target"] if hub else review["target"]
+        origin = target["app"] if hub else target["bundled"]["appOrigin"]
+        issuer = target["issuer"]
+        if (not re.fullmatch(r"[a-f0-9]{64}", checksum)
+                or not re.fullmatch(settings.BUNDLED_ORIGIN, origin)
+                or not re.fullmatch(settings.BUNDLED_ORIGIN, issuer)
+                or (review["first"]["subject"] if hub else review["first"]) != subject):
+            raise ValueError(problem)
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise ValueError(problem) from None
+    print(f"First superadmin for {origin} via {issuer}, subject {subject}.")
     if input("Verify the owner and type the application domain to approve > ") != origin[8:]:
         raise ValueError("No approval. Application domain did not match.")
     run(*command, "--apply" if hub else "--review", checksum, stdin=body,
