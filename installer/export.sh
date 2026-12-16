@@ -15,13 +15,16 @@ settings=$(digest settings.py)
 EOF
 cat <<'EOF'
 umask 077
-if [ "${1:-}" = pilot ]; then
-  if [ "$(id -u)" = 0 ]; then echo "Run the pilot without sudo." >&2; exit 1; fi
-  cache="$HOME/.cache/meldgrove/$revision"
-else
-  if [ "$(id -u)" != 0 ]; then echo "Run the installer as root on the server." >&2; exit 1; fi
-  cache="/var/cache/meldgrove/$revision"
-fi
+case "${1:-}" in
+  pilot|bundled)
+    if [ "$(id -u)" = 0 ]; then echo "Run $1 without sudo." >&2; exit 1; fi
+    cache="$HOME/.cache/meldgrove/$revision"
+    ;;
+  *)
+    if [ "$(id -u)" != 0 ]; then echo "Run the installer as root on the server." >&2; exit 1; fi
+    cache="/var/cache/meldgrove/$revision"
+    ;;
+esac
 mkdir -p "$cache"
 fetch() {
   path="$cache/$1"

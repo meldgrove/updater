@@ -132,3 +132,117 @@ class PilotTest(unittest.TestCase):
             ):
                 cli.main()
             self.assertEqual(result.exception.code, 2)
+
+
+class BundledTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        self.root = Path(folder.name).resolve()
+        checkout = self.root / "iam"
+        (checkout / "bundled").mkdir(parents=True)
+        os.chdir(checkout)
+        for name in cli.BUNDLE_COMPOSE:
+            Path(name).touch()
+        for name in cli.BUNDLE_FILES:
+            (Path("bundled") / name).touch()
+        self.config = self.root / "config.json"
+        self.config.write_text("{}")
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.saved = self.state / ".env"
+        self.saved.write_text("unchanged")
+        self.saved.chmod(0o600)
+        self.launch = self.enter_patch(patch("os.execvpe"))
+        self.enter_patch(patch("os.geteuid", return_value=1000))
+
+    def enter_patch(self, mock):
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    @staticmethod
+    def invoke(*args):
+        with patch("sys.argv", ["meldgrove", *args]):
+            cli.main()
+
+    def test_only_the_local_iam_installer_receives_arguments(self):
+        env = {
+            "PATH": "/untrusted", "HOME": "/home/test", "PYTHONPATH": "other",
+            "DOCKER_HOST": "ssh://example.invalid", "DOCKER_CONTEXT": "remote", "DOCKER_CONFIG": "/other",
+            "COMPOSE_PROJECT_NAME": "existing", "COMPOSE_FILE": "other", "IAM_VERSION": "latest",
+            "OIDC_CLIENT_SECRET": "private", "DATABASE_URL": "private",
+        }
+        for args in (["install", "../new", "../config.json"], ["first", "../state"],
+                     ["start", "../state"], ["rotate", "../state"]):
+            with (self.subTest(args=args), patch.dict(os.environ, env, clear=True),
+                  patch("sys.stdout.isatty", return_value=True)):
+                self.invoke("bundled", "iam", *args)
+                self.launch.assert_called_once_with("python3", [
+                    "python3", "-IsB", "bundled/install.py", args[0], *map(os.path.abspath, args[1:]),
+                ], {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/test",
+                    "DOCKER_HOST": "unix:///var/run/docker.sock"})
+                self.launch.reset_mock()
+        self.assertFalse(Path(".env").exists())
+        self.assertFalse((self.root / "new").exists())
+        self.assertEqual(self.saved.read_text(), "unchanged")
+
+    def test_reject_invalid_invocations(self):
+        for args in (["hub", "start", "../state"], ["iam", "install", "../new"],
+                     ["iam", "rotate", "../state", "../config.json"], ["iam", "check", "../state"],
+                     ["iam", "start", "../state", "--review"], ["iam", "start", "../state", "--version", "1.0.0"]):
+            with self.subTest(args=args), patch("sys.stderr"), self.assertRaises(SystemExit) as result:
+                self.invoke("bundled", *args)
+            self.assertEqual(result.exception.code, 2)
+        with patch("os.geteuid", return_value=0), self.assertRaisesRegex(ValueError, "sudo"):
+            self.invoke("bundled", "iam", "start", "../state")
+        with patch("sys.stdout.isatty", return_value=False), self.assertRaisesRegex(ValueError, "terminal"):
+            self.invoke("bundled", "iam", "first", "../state")
+        self.launch.assert_not_called()
+
+    def test_require_fresh_checkout_and_safe_paths(self):
+        install = ["bundled", "iam", "install", "../new", "../config.json"]
+        for path in (Path(".env"), Path("bundled/.env")):
+            path.symlink_to("missing")
+            with self.assertRaises(ValueError):
+                self.invoke(*install)
+            path.unlink()
+        for path in (Path("bundled/install.py"), Path("compose.bundled.yaml"), self.config):
+            path.unlink()
+            path.symlink_to(self.saved)
+            with self.assertRaises(ValueError):
+                self.invoke(*install)
+            path.unlink()
+            path.touch()
+        for path in (Path("bundled"), Path("bundled/install.py"), self.config):
+            original = path.stat().st_mode
+            path.chmod(original | 0o002)
+            with self.assertRaises(ValueError):
+                self.invoke(*install)
+            path.chmod(original)
+        (self.root / "link").symlink_to(self.state)
+        for state in ("inside", "../state", "../missing/new", "../link", "../link/new"):
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                self.invoke("bundled", "iam", "install", state, "../config.json")
+        self.launch.assert_not_called()
+
+    def test_rotate_requires_private_state(self):
+        def refused():
+            with self.assertRaises(ValueError):
+                self.invoke("bundled", "iam", "rotate", "../state")
+            self.launch.assert_not_called()
+
+        os.link(self.saved, self.root / "other")
+        refused()
+        (self.root / "other").unlink()
+        for path in (self.state, self.saved):
+            original = path.stat().st_mode
+            path.chmod(original | 0o040)
+            refused()
+            path.chmod(original)
+        (self.state / ".lock").symlink_to(self.config)
+        refused()
+        (self.state / ".lock").unlink()
+        self.saved.unlink()
+        self.saved.symlink_to(self.config)
+        refused()

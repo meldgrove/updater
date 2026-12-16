@@ -247,8 +247,79 @@ def pilot(review):
     os.execvpe("node", ["node", str(runner)] + (["--review"] if review else []), env)
 
 
+BUNDLE_COMPOSE = ("compose.yaml", "compose.postgres.yaml", "compose.bundled.yaml")
+BUNDLE_FILES = ("install.py", "roles.json", "proxy.conf", "access.sql", "recovery.sql",
+                "directory.sql", "reserve.sql")
+
+
+def local_path(value):
+    path = Path(os.path.abspath(value))
+    if path != Path(os.path.realpath(value)) or path.is_symlink():
+        raise ValueError("Use paths without symbolic links.")
+    return path
+
+
+def bundle_state(state):
+    """Check private paths here. IAM validates the saved project and checkout before use."""
+    if not state.is_dir() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
+        raise ValueError("Use a private installation directory owned by this user.")
+    saved = state / ".env"
+    for path in (saved, state / ".lock"):
+        if path != saved and not os.path.lexists(path):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Use regular files for the installation settings and lock.")
+        info = path.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ValueError("Protect the installation settings and lock with owner-only permissions.")
+
+
+def bundled():
+    """Hand off to the selected IAM release. Never run host setup for a bundle."""
+    parser = argparse.ArgumentParser(prog="meldgrove bundled", description=bundled.__doc__)
+    parser.add_argument("app", choices=["iam"])
+    parser.add_argument("action", choices=["install", "first", "start", "rotate"])
+    parser.add_argument("state")
+    parser.add_argument("config", nargs="?")
+    args = parser.parse_args(sys.argv[2:])
+    if (args.action == "install") != (args.config is not None):
+        parser.error("Supply the configuration JSON for bundled iam install only")
+    if os.geteuid() == 0:
+        raise ValueError("Run bundled IAM without sudo.")
+    folder = Path("bundled")
+    if any(os.path.lexists(path) for path in (ENV, folder / ".env")):
+        raise ValueError("Use a separate IAM checkout without existing settings.")
+    if not folder.is_dir() or any(path.stat().st_mode & 0o002 for path in (Path.cwd(), folder)):
+        raise ValueError("Protect the IAM checkout from changes by other users.")
+    files = [Path(name) for name in BUNDLE_COMPOSE] + [folder / name for name in BUNDLE_FILES]
+    for path in files:
+        if not path.is_file() or path.resolve() != Path.cwd() / path or path.stat().st_mode & 0o002:
+            raise ValueError("Use a trusted IAM checkout with the bundled installer.")
+    state = local_path(args.state)
+    if state.is_relative_to(Path.cwd()):
+        raise ValueError("Keep the private installation directory outside the checkout.")
+    command = ["python3", "-IsB", str(folder / "install.py"), args.action, str(state)]
+    if args.action == "install":
+        if os.path.lexists(state) or not state.parent.is_dir():
+            raise ValueError("Choose a new state directory under an existing directory.")
+        config = local_path(args.config)
+        if not config.is_file() or config.stat().st_mode & 0o002:
+            raise ValueError("Use a regular configuration file protected from changes by other users.")
+        command.append(str(config))
+    else:
+        bundle_state(state)
+        if args.action == "first" and not sys.stdout.isatty():
+            raise ValueError("Use a private interactive terminal for enrollment.")
+    # Keep local registry authentication. Discard project, image, Python and remote Docker overrides.
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(Path.home()),
+           "DOCKER_HOST": "unix:///var/run/docker.sock"}
+    os.execvpe("python3", command, env)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["bundled"]:
+        return bundled()
+    parser = argparse.ArgumentParser(description=__doc__, epilog="For bundled IAM, use ./meldgrove bundled --help.")
     parser.add_argument("action", choices=["install", "repair", "check", "pilot"])
     parser.add_argument("app", choices=APPS)
     parser.add_argument("--version", help="exact image version for a new installation")
