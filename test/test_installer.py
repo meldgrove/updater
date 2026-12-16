@@ -246,3 +246,80 @@ class BundledTest(unittest.TestCase):
         self.saved.unlink()
         self.saved.symlink_to(self.config)
         refused()
+
+
+class GuidedSignInTest(unittest.TestCase):
+    def test_guide_and_add_use_the_iam_launcher(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.addCleanup(os.chdir, Path.cwd())
+            os.chdir(root)
+            Path("bundled").mkdir()
+            for item in cli.BUNDLE_COMPOSE:
+                Path(item).touch()
+            for item in cli.BUNDLE_FILES:
+                Path("bundled", item).touch()
+            with (patch("os.geteuid", return_value=1000), patch("os.execvpe") as launch,
+                  patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True)):
+                BundledTest.invoke("install", "iam", "--bundled", "../fresh", "--version", "1.0.0")
+                self.assertEqual(launch.call_args.args[1][-3:], ["guide", os.path.abspath("../fresh"), "1.0.0"])
+                with patch.object(cli, "bundle_state"):
+                    BundledTest.invoke("bundled", "iam", "add", "../existing", "crm", "https://crm.example.invalid")
+                    self.assertEqual(launch.call_args.args[1][-2:], ["crm", "https://crm.example.invalid"])
+
+    def test_first_admin_requires_confirmation_of_the_actual_target(self):
+        for app in ("hub", "crm"):
+            domain = app + ".example.invalid"
+            origin = "https://" + domain
+            target = {"issuer": "https://login.example.invalid", "app": origin, "bundled": {"appOrigin": origin}}
+            dry = {"checksum": "a" * 64, "first": {"subject": "121", "target": target}} if app == "hub" else {
+                "review": "b" * 64, "target": target, "first": "121"}
+            answers = ["121"] if app == "hub" else ["121", "O'Brien", "admin@example.invalid"]
+            for answer in (domain, "unrelated.example.invalid"):
+                with (patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch("builtins.input", side_effect=answers+[answer]),
+                      patch.object(cli,"run",return_value=cli.json.dumps(dry)) as run):
+                    if answer != domain:
+                        with self.assertRaises(ValueError):
+                            cli.first_admin(app, "web")
+                        run.assert_called_once()
+                    else:
+                        cli.first_admin(app,"web")
+                        self.assertEqual(run.call_count, 2)
+                        self.assertEqual(run.call_args.args[-1], dry.get("review",dry.get("checksum")))
+                        self.assertEqual(run.call_args.kwargs["stdin"],run.call_args_list[0].kwargs["stdin"])
+                        if app == "crm":
+                            self.assertEqual(cli.json.loads(run.call_args.kwargs["stdin"])["name"], "O'Brien")
+
+    def test_malformed_first_admin_response_never_applies(self):
+        for result in ("{}", "null", "[]", "not-json", '{"checksum":null,"first":{"subject":"121","target":{}}}'):
+            with (patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                  patch("builtins.input", side_effect=["121"]), patch.object(cli, "run", return_value=result) as run):
+                with self.assertRaisesRegex(ValueError, "Check IAM approval"):
+                    cli.first_admin("hub", "web")
+                run.assert_called_once()
+
+    def test_private_app_handoff(self):
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "settings"
+            for app in ("hub", "crm"):
+                domain = app + ".example.invalid"
+                content = ("APP_URL=https://" + domain + "\nIAM_BUNDLED=1\nIAM_BUNDLED_APP=" + app +
+                           "\nOIDC_ISSUER=https://login.example.invalid\nIAM_ORIGIN=https://iam.example.invalid\n"
+                           "OIDC_CLIENT_ID=123\nOIDC_CLIENT_SECRET=" + "a"*30 +
+                           "\nIAM_ZITADEL_TOKEN=" + "b"*64 + "\n" +
+                           ("DIRECTORY=local\nOIDC_PKCE=1\n" if app=="hub" else "IAM_NATIVE=1\n"))
+                file.write_text(content)
+                file.chmod(0o600)
+                with patch("builtins.input",side_effect=[domain, "", "", "login.example.invalid"]):
+                    env = cli.new_env(app,"1.0.0",file)
+                self.assertIn("OIDC_CLIENT_ID='123'",env)
+                self.assertIn("IAM_BUNDLED='1'",env)
+                file.chmod(0o644)
+                with self.assertRaises(ValueError):
+                    cli.settings.read_client(app,file,"https://"+domain)
+                file.chmod(0o600)
+                for bad in (content+"DOCKER_HOST=other\n", content+"APP_URL=other\n",
+                            content.replace("a"*30, "$(echo unsafe)"), content.replace("APP="+app,"APP=event")):
+                    file.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        cli.settings.read_client(app,file,"https://"+domain)
