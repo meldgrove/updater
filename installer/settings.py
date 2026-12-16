@@ -2,6 +2,8 @@
 
 import base64
 import getpass
+import os
+import stat
 import re
 import secrets
 import sys
@@ -67,7 +69,43 @@ def _url(value: str, *, database: bool = False) -> str:
     raise ValueError("Enter the HTTPS issuer URL without credentials, query or fragment.")
 
 
-def collect(app: str) -> dict[str, str]:
+def read_client(app, path, origin):
+    """Treat the handoff as data, never a shell or Compose program."""
+    problem = "Use the private, unmodified file for this app from the IAM installer."
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 4096:
+            raise ValueError(problem)
+        raw = source.read(4097)
+    if not raw.isascii() or len(raw) > 4096:
+        raise ValueError(problem)
+    values = {}
+    for line in raw.decode().splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key in values:
+            raise ValueError(problem)
+        values[key] = value
+    expected = {"IAM_BUNDLED": "1", "APP_URL": origin, "IAM_BUNDLED_APP": app}
+    if app == "hub":
+        expected.update(DIRECTORY="local", OIDC_PKCE="1")
+    elif app == "crm":
+        expected.update(IAM_NATIVE="1")
+    else:
+        raise ValueError(problem)
+    host = r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
+    fields = {"OIDC_ISSUER": host, "IAM_ORIGIN": host, "OIDC_CLIENT_ID": r"[0-9]{1,32}",
+              "OIDC_CLIENT_SECRET": r"[A-Za-z0-9._~-]{24,}", "IAM_ZITADEL_TOKEN": r"[a-f0-9]{64}"}
+    if (set(values) != set(fields) | set(expected)
+            or any(values[k] != v for k, v in expected.items())
+            or any(not re.fullmatch(pattern, values[k]) for k, pattern in fields.items())
+            or len({origin, values["IAM_ORIGIN"], values["OIDC_ISSUER"]}) != 3
+            or values["IAM_ZITADEL_TOKEN"] == values["OIDC_CLIENT_SECRET"]):
+        raise ValueError(problem)
+    return values
+
+
+def collect(app: str, handoff=None) -> dict[str, str]:
     if app not in _ACCESS:
         raise ValueError("Unknown Meldgrove app.")
     domain = _ask("Public domain").lower().removeprefix("https://").removesuffix("/")
@@ -94,21 +132,28 @@ def collect(app: str) -> dict[str, str]:
     else:
         raise ValueError("Choose bundled or external PostgreSQL.")
 
-    callback = {"iam": "/oidc/callback/", "event": "/auth/callback"}.get(
-        app, "/api/auth/callback/oidc"
-    )
-    print(
-        f"Register a confidential OpenID Connect client with PKCE. Redirect URI {origin}{callback}"
-    )
-    if app == "iam":
-        print(f"Post-logout redirect URI {origin}/login/")
-    if app == "hub":
-        print(f"Back-channel logout URL {origin}/api/auth/backchannel-logout")
-    values.update(
-        OIDC_ISSUER=_url(_ask("Exact HTTPS issuer URL")),
-        OIDC_CLIENT_ID=_ask("Client ID", app),
-        OIDC_CLIENT_SECRET=_ask("Client secret", secret=True),
-    )
+    if handoff:
+        client = read_client(app, handoff, origin)
+        print(f"Connect {origin} to {client['IAM_ORIGIN']} with sign-in at {client['OIDC_ISSUER']}.")
+        if _ask("Verify the addresses independently and enter the sign-in domain") != client["OIDC_ISSUER"][8:]:
+            raise ValueError("Sign-in domain did not match.")
+        values.update(client)
+    else:
+        callback = {"iam": "/oidc/callback/", "event": "/auth/callback"}.get(
+            app, "/api/auth/callback/oidc"
+        )
+        print(
+            f"Register a confidential OpenID Connect client with PKCE. Redirect URI {origin}{callback}"
+        )
+        if app == "iam":
+            print(f"Post-logout redirect URI {origin}/login/")
+        if app == "hub":
+            print(f"Back-channel logout URL {origin}/api/auth/backchannel-logout")
+        values.update(
+            OIDC_ISSUER=_url(_ask("Exact HTTPS issuer URL")),
+            OIDC_CLIENT_ID=_ask("Client ID", app),
+            OIDC_CLIENT_SECRET=_ask("Client secret", secret=True),
+        )
     if app == "event":
         values["EVENT_LINK_KEY"] = secrets.token_hex(32)
     else:

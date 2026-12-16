@@ -46,9 +46,9 @@ def version_for_install(version):
     return version
 
 
-def new_env(app, version):
+def new_env(app, version, handoff=None):
     name = app.upper() + "_VERSION"
-    values = settings.collect(app)
+    values = settings.collect(app, handoff) if handoff else settings.collect(app)
     values["UPDATER_TOKEN"] = secrets.token_hex(32)
     return f"{name}={version}\n" + "".join(f"{key}='{value}'\n" for key, value in values.items())
 
@@ -274,15 +274,19 @@ def bundle_state(state):
             raise ValueError("Protect the installation settings and lock with owner-only permissions.")
 
 
-def bundled():
+def bundled(guide=None):
     """Hand off to the selected IAM release. Never run host setup for a bundle."""
     parser = argparse.ArgumentParser(prog="meldgrove bundled", description=bundled.__doc__)
     parser.add_argument("app", choices=["iam"])
-    parser.add_argument("action", choices=["install", "first", "start", "rotate"])
+    parser.add_argument("action", choices=["install", "first", "start", "rotate", "add"])
     parser.add_argument("state")
     parser.add_argument("config", nargs="?")
-    args = parser.parse_args(sys.argv[2:])
-    if (args.action == "install") != (args.config is not None):
+    parser.add_argument("origin", nargs="?")
+    args = parser.parse_args(sys.argv[2:] if not guide else ["iam", "install", guide.bundled])
+    if args.action == "add":
+        if args.config not in set(APPS) - {"iam"} or not args.origin:
+            parser.error("Use bundled iam add STATE APP HTTPS_ORIGIN")
+    elif args.origin or (not guide and (args.action == "install") != (args.config is not None)):
         parser.error("Supply the configuration JSON for bundled iam install only")
     if os.geteuid() == 0:
         raise ValueError("Run bundled IAM without sudo.")
@@ -302,12 +306,20 @@ def bundled():
     if args.action == "install":
         if os.path.lexists(state) or not state.parent.is_dir():
             raise ValueError("Choose a new state directory under an existing directory.")
-        config = local_path(args.config)
-        if not config.is_file() or config.stat().st_mode & 0o002:
-            raise ValueError("Use a regular configuration file protected from changes by other users.")
-        command.append(str(config))
+        if guide:
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise ValueError("Use an interactive terminal for guided sign-in setup.")
+            command[3] = "guide"
+            command.append(version_for_install(guide.version))
+        else:
+            config = local_path(args.config)
+            if not config.is_file() or config.stat().st_mode & 0o002:
+                raise ValueError("Use a regular configuration file protected from changes by other users.")
+            command.append(str(config))
     else:
         bundle_state(state)
+        if args.action == "add":
+            command.extend([args.config, args.origin])
         if args.action == "first" and not sys.stdout.isatty():
             raise ValueError("Use a private interactive terminal for enrollment.")
     # Keep local registry authentication. Discard project, image, Python and remote Docker overrides.
@@ -316,16 +328,56 @@ def bundled():
     os.execvpe("python3", command, env)
 
 
+def first_admin(app, service):
+    """Confirm exactly one dry run, without requiring the operator to compose a mapping."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("Use a private terminal for the first administrator.")
+    hub = app == "hub"
+    command = ["docker", "compose", "exec", "-T", service]
+    command.extend(["node", "apps/server/dist/cli.mjs", "people"] if hub else ["cli", "staff"])
+    command.append("bundle-first")
+    subject = input("Verified numeric subject from IAM > ")
+    if not re.fullmatch(r"[0-9]{1,32}", subject):
+        raise ValueError("Check the verified IAM subject.")
+    account = {"subject": subject}
+    if not hub:
+        account.update(name=settings._ask("Display name"), email=settings._ask("Account email"))
+    body = json.dumps(account)
+    problem = ("Check IAM approval and protected recovery. " +
+               ("Attempt Hub sign-in once first." if hub else "Use an empty CRM."))
+    review = json.loads(run(*command, stdin=body, error=problem))
+    checksum = review["checksum" if hub else "review"]
+    target = review["first"]["target"] if hub else review["target"]
+    origin = target["app"] if hub else target["bundled"]["appOrigin"]
+    if (not re.fullmatch(r"[a-f0-9]{64}", checksum)
+            or (review["first"]["subject"] if hub else review["first"]) != subject):
+        raise ValueError(problem)
+    print(f"First superadmin for {origin} via {target['issuer']}, subject {subject}.")
+    if input("Verify the owner and type the application domain to approve > ") != origin[8:]:
+        raise ValueError("No approval. Application domain did not match.")
+    run(*command, "--apply" if hub else "--review", checksum, stdin=body,
+        error="Could not confirm the approval. Check the current assignments before retrying.")
+    print("First superadmin assigned. Sign in again with the verified passkey.")
+
+
 def main():
     if sys.argv[1:2] == ["bundled"]:
         return bundled()
     parser = argparse.ArgumentParser(description=__doc__, epilog="For bundled IAM, use ./meldgrove bundled --help.")
-    parser.add_argument("action", choices=["install", "repair", "check", "pilot"])
+    parser.add_argument("action", choices=["install", "repair", "check", "pilot", "first-admin"])
     parser.add_argument("app", choices=APPS)
+    parser.add_argument("--bundled", help="new IAM state path or private Hub/CRM handoff file")
     parser.add_argument("--version", help="exact image version for a new installation")
     parser.add_argument("--review", action="store_true", help="pause during the local ZITADEL pilot")
     args = parser.parse_args()
     action, app = args.action, args.app
+    if args.bundled is not None:
+        if action != "install" or app not in ("iam", "hub", "crm") or not args.bundled or args.review:
+            parser.error("Use install iam|hub|crm --bundled PATH")
+        if app == "iam":
+            return bundled(args)
+    if action == "first-admin" and app not in ("hub", "crm"):
+        parser.error("Use first-admin hub|crm")
     if action == "pilot":
         if app != "iam" or args.version is not None:
             parser.error("Use pilot iam [--review] in a fresh IAM checkout")
@@ -350,12 +402,14 @@ def main():
             raise ValueError("Settings already exist. Use check or repair to keep this installation.")
         print("New installation with automatic Stable updates. Use an empty database.")
         original = None
-        candidate = new_env(app, version_for_install(args.version))
+        candidate = new_env(app, version_for_install(args.version), args.bundled)
     else:
         if not ENV.is_file():
             raise ValueError("No .env here. Restore the installation settings first.")
         if ENV.stat().st_mode & 0o077:
             raise ValueError("Protect the app credentials first with chmod 600 .env.")
+        if action == "first-admin":
+            return first_admin(app, service)
         original = ENV.read_bytes().decode()
         candidate = with_token(original) if action == "repair" else original
     project = prepare(app, service, action, original, candidate)
@@ -363,7 +417,13 @@ def main():
         start(action, service)
     verify(project, service, action)
     if action == "install":
-        print(settings.instructions(app))
+        if args.bundled:
+            print("Set up HTTPS. Back up .env privately. Approve this account in IAM.")
+            if app == "hub":
+                print("Attempt Hub sign-in once. It records the subject and grants no role.")
+            print("Run sudo ./meldgrove first-admin " + app)
+        else:
+            print(settings.instructions(app))
 
 
 if __name__ == "__main__":

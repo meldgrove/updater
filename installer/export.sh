@@ -15,8 +15,8 @@ settings=$(digest settings.py)
 EOF
 cat <<'EOF'
 umask 077
-case "${1:-}" in
-  pilot|bundled)
+case "${1:-}:${2:-}:${3:-}" in
+  pilot:*|bundled:*|install:iam:--bundled)
     if [ "$(id -u)" = 0 ]; then echo "Run $1 without sudo." >&2; exit 1; fi
     cache="$HOME/.cache/meldgrove/$revision"
     ;;
