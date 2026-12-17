@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/sigstore/sigstore-go v1.4.1
-	github.com/theupdateframework/go-tuf/v2 v2.5.0
+	github.com/theupdateframework/go-tuf/v2 v2.6.0
 )
 
 require (
