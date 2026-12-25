@@ -435,11 +435,25 @@ eventually 90 status_has '.last.result == "installed" and .installedSource == "m
 env_tag_is "2.0.3-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
 pinned_revision_is 2.0.3-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
 version 2.0.3-rc.1 unhealthy
-ask_manual 0a1e 2.0.3-rc.1 unstable "$(registry_digest 2.0.3-rc.1)"
+candidate_digest=$(registry_digest 2.0.3-rc.1)
+ask_manual 0a1e 2.0.3-rc.1 unstable "$candidate_digest"
 eventually 120 status_has '.last.version == "2.0.3-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
 env_tag_is "2.0.3-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
 pinned_revision_is 2.0.3-main.1 || fail "rollback started $(pinned_revision)"
 pass "a moved tag cannot replace an approved main build or release candidate, even on rollback"
+
+# Images pulled by digest have no tag.
+has_image() { docker image ls --digests "$app" --format '{{.Tag}} {{.Digest}}' | grep -Fx "<none> $1" > /dev/null; }
+has_image "$candidate_digest" || fail "the image of the failed candidate is not on the server"
+version 2.0.3-main.2
+next_digest=$(registry_digest 2.0.3-main.2)
+ask_manual 0a1f 2.0.3-main.2 main "$next_digest"
+eventually 90 status_has '.last.version == "2.0.3-main.2" and .last.result == "installed"' || fail "the next main build did not install: $(status)"
+candidate_gone() { ! has_image "$candidate_digest"; }
+eventually 15 candidate_gone || fail "an older image without a tag was not removed"
+has_image "$next_digest" || fail "the image of the running build was removed"
+has_image "$main_digest" || fail "the image of the build before was removed"
+pass "older development builds are removed, the one before is kept"
 
 as_root sh updater-setup.sh remove > remove.log || fail "remove failed: $(cat remove.log)"
 grep -q "The database dumps before updates stay in $backups" remove.log || fail "remove does not name the dumps: $(cat remove.log)"

@@ -473,12 +473,25 @@ progress starting
 if restart "$@"; then
   cat "$log"
   finish installed ""
-  # Keep this version and the one before; untag older images of the app.
-  docker image ls "$repository" --format '{{.Tag}}' | while read -r tag; do
-    case $tag in "$version" | "$before" | '<none>') continue ;; esac
-    if printf '%s\n' "$tag" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?'; then
-      docker image rm "$repository:$tag" > /dev/null 2>&1 || true
-    fi
+  # Keep this version and the one before; remove older images of the app. A
+  # development build is pulled by digest, so its image has no tag. Docker
+  # keeps an image that a container still uses.
+  case $image in *@*) before_digest=${image##*@} ;; *) before_digest="" ;; esac
+  docker image ls --digests "$repository" --format '{{.Tag}} {{.Digest}}' | while read -r tag old; do
+    case $tag in
+      "$version" | "$before") ;;
+      '<none>')
+        case $old in
+          "$digest" | "$before_digest" | '<none>') ;;
+          *) docker image rm "$repository@$old" > /dev/null 2>&1 || true ;;
+        esac
+        ;;
+      *)
+        if printf '%s\n' "$tag" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?'; then
+          docker image rm "$repository:$tag" > /dev/null 2>&1 || true
+        fi
+        ;;
+    esac
   done
   exit 0
 fi
