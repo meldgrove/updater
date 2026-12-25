@@ -7,7 +7,7 @@ COPY *.go host-setup.sh ./
 RUN go vet ./... && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /updater .
 
 # Alpine: the release workflow starts the image with uname, id and printenv.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 COPY --from=build /updater /usr/local/bin/updater
 # The volume that the updater shares with the host (requests, results) and
 # keeps its state in over deployments. A new named volume takes this owner.
