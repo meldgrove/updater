@@ -110,10 +110,13 @@ cat > "$deploy.new" << 'EOF'
 # the version to the variable VERSION_VARIABLE (from the updater's
 # environment) in the env file, and docker compose up --wait. When the
 # request names a digest (the image whose signature the updater checked),
-# the pulled image must be that one, or nothing changes. When that
-# fails, the env file goes back to what it was and the version before starts
-# again; the database stays as the new version left it, and the message
-# names the dump.
+# the pulled image must be that one, or nothing changes. The images of the
+# backup agent and of the updater itself follow moving tags: what the
+# registry has there runs only when Meldgrove's release workflow signed it;
+# otherwise the server keeps the image it has. When the app does not start,
+# the env file goes back to what it was and the version before starts again;
+# the database stays as the new version left it, and the message names the
+# dump.
 #
 # The dump: when the project has a backup-agent service (the Meldgrove
 # Backup Agent) and no env file sets UPDATE_BACKUP=off, the agent's image
@@ -148,11 +151,14 @@ env_files=$(inspect '{{index .Config.Labels "com.docker.compose.project.environm
 setting() { inspect '{{range .Config.Env}}{{println .}}{{end}}' | sed -n "s/^$1=//p" | head -n 1; }
 image=$(setting IMAGE)
 variable=$(setting VERSION_VARIABLE)
-updater_image=$(inspect '{{.Config.Image}}')
+# running_updater: the updater's running container.
+running_updater() {
+  docker ps --quiet --filter "label=com.docker.compose.project=$project" \
+    --filter label=com.docker.compose.service=updater | head -n 1
+}
 # updater <command…>: run the updater's command in its running container.
 updater() {
-  running=$(docker ps --quiet --filter "label=com.docker.compose.project=$project" \
-    --filter label=com.docker.compose.service=updater | head -n 1)
+  running=$(running_updater)
   [ -n "$running" ] && docker exec "$running" updater "$@"
 }
 
@@ -190,13 +196,65 @@ has_agent() {
   { compose "$@" config --services 2> /dev/null || compose "$@" config --no-interpolate --services 2> /dev/null; } |
     grep -x backup-agent > /dev/null
 }
-# pull_agent: pull the backup agent's image, when the project has one. Its
-# tag moves (0.1), and docker compose up pulls only missing images, so
-# without this it would never update.
-pull_agent() {
-  if has_agent "$@"; then
-    compose "$@" pull --quiet backup-agent > /dev/null 2>&1 ||
-      echo "Could not pull the backup agent's image; it keeps the one it has." >&2
+# Whether an image below was checked. Docker Compose must then start the
+# local image and pull no tag again, also with pull_policy: always.
+checked=false
+# pull_checked <image> <repository>: update an image whose tag moves, such as
+# ghcr.io/meldgrove/backup-agent:0.1. The running updater finds the digest
+# behind the tag and checks that the release workflow signed it for the
+# repository; the server pulls that digest and names it with the tag.
+# Otherwise the server keeps the image it has; fails when it has none, since
+# Docker Compose would then pull the tag unchecked.
+pull_checked() {
+  checked=true
+  running=$(running_updater)
+  source=${1%@*}
+  case ${source##*/} in *:*) source=${source%:*} ;; esac
+  # The updater's sign-in is for the app's registry only.
+  if [ "${1%%/*}" = "${image%%/*}" ]; then
+    answer=$(docker exec "$running" updater verify-image "$1" --repo "$2" 2>&1) && signed=true || signed=false
+  else
+    answer=$(docker exec --env REGISTRY_USERNAME= --env REGISTRY_PASSWORD= "$running" \
+      updater verify-image "$1" --repo "$2" 2>&1) && signed=true || signed=false
+  fi
+  found=$(printf '%s\n' "$answer" | sed -n 's/^signed: .* (\(sha256:[0-9a-f]\{64\}\)) is .*/\1/p' | head -n 1)
+  if [ "$signed" = true ] && [ -n "$found" ]; then
+    if answer=$(docker pull --quiet "$source@$found" 2>&1) &&
+      case $1 in *@*) ;; *) answer=$(docker tag "$source@$found" "$1" 2>&1) ;; esac; then
+      echo "$1 is $found, signed by Meldgrove's release workflow for $2."
+      return 0
+    fi
+  fi
+  echo "Did not update $1; the server keeps the image it has. $(printf '%s' "$answer" | tail -n 1)" >&2
+  docker image inspect "$1" > /dev/null 2>&1
+}
+# pull_service <service> <repository> <compose arguments…>: update the image
+# of a service whose tag moves (0.1), as the Compose files name it now: docker
+# compose up pulls only missing images, so without this it would never update.
+# On any registry (also a mirror), Meldgrove's image is checked. An own build
+# carries no signature of Meldgrove: it is pulled without a check, as an
+# app's own build.
+pull_service() {
+  service=$1
+  published=$2
+  shift 2
+  # Without interpolation as well: .env may still lack the version variable.
+  if ! reference=$(compose "$@" config --images "$service" 2> /dev/null) &&
+    ! reference=$(compose "$@" config --no-interpolate --images "$service" 2> "$log"); then
+    answer=$(last_error "$log")
+    return 1
+  fi
+  # The list also has the images of the services it depends on.
+  found=$(printf '%s\n' "$reference" | grep -E "(^|/)$published([:@]|\$)" | head -n 1)
+  if [ -n "$found" ]; then
+    pull_checked "$found" "$published"
+  elif printf '%s\n' "$reference" | grep -F "\$" > /dev/null; then
+    # A missing setting names the image: it may be Meldgrove's.
+    answer="Its image depends on a setting that is missing in .env."
+    return 1
+  else
+    compose "$@" pull --quiet "$service" > /dev/null 2>&1 ||
+      echo "Could not pull the image of the service $service; it keeps the one it has." >&2
   fi
 }
 
@@ -354,11 +412,11 @@ replace_env() {
   return 1
 }
 # restart <log>: what docker compose up says, and whether it succeeded. With
-# a checked digest, Compose starts the image just checked and pulls no tag
+# a checked image, Compose starts the image just checked and pulls no tag
 # again, also for a service with pull_policy: always (where Compose knows
 # up --pull).
 restart() {
-  if [ -n "$digest" ] && compose up --help 2> /dev/null | grep -q -- '--pull'; then
+  if { [ -n "$digest" ] || [ "$checked" = true ]; } && compose up --help 2> /dev/null | grep -q -- '--pull'; then
     compose "$@" up --detach --wait --wait-timeout 900 --quiet-pull --pull missing > "$log" 2>&1
   else
     compose "$@" up --detach --wait --wait-timeout 900 --quiet-pull > "$log" 2>&1
@@ -382,11 +440,14 @@ if [ -n "$digest" ]; then
   fi
   echo "$target is $digest, the image whose signature the updater checked."
 fi
-docker pull --quiet "$updater_image" > /dev/null 2>&1 || echo "Could not pull the updater's image; it keeps the one it has." >&2
-pull_agent "$@"
+if ! pull_service updater meldgrove/updater "$@" ||
+  { has_agent "$@" && ! pull_service backup-agent meldgrove/backup-agent "$@"; }; then
+  finish failed "The server has no checked image for the service $service: $(printf '%s' "$answer" | tail -n 1) Nothing was changed."
+  exit 1
+fi
 
 # The database before the update, dumped by the backup agent's image just
-# pulled (or, when that pull failed, the one the server has). Nothing has
+# pulled (or, when that failed, the one the server has). Nothing has
 # changed yet: when the dump fails, the installation stops here.
 backups=/var/backups/meldgrove-updater/$project
 if [ "$(env_value UPDATE_BACKUP | tr '[:upper:]' '[:lower:]')" = off ]; then
@@ -415,9 +476,12 @@ else
   next=$backups/$project-$label-$(date -u +%Y%m%dT%H%M%SZ).dump
   echo "Backing up the database to $next."
   # Every error of these steps goes to the log, which names the reason.
+  # The agent's image runs as it is on the server, also with pull_policy:
+  # always. An override, because older Compose versions have no run --pull.
   if {
-    mkdir -p "$backups" && chmod 0700 /var/backups/meldgrove-updater "$backups" && rm -f "$backups"/*.partial &&
-      (umask 077 && compose "$@" run --rm --no-deps -T backup-agent dump-database < /dev/null > "$next.partial") &&
+    printf 'services:\n  backup-agent:\n    pull_policy: never\n' > "$state/dump.yaml" &&
+      mkdir -p "$backups" && chmod 0700 /var/backups/meldgrove-updater "$backups" && rm -f "$backups"/*.partial &&
+      (umask 077 && compose "$@" --file "$state/dump.yaml" run --rm --no-deps -T backup-agent dump-database < /dev/null > "$next.partial") &&
       mv -f "$next.partial" "$next"
   } 2> "$log"; then
     dump=$next

@@ -307,9 +307,10 @@ touches the updater's volume: it takes the request and reports back with
    `VERSION_VARIABLE` from the updater's own configuration;
 2. pulls the image (and the updater's, and the
    [backup agent](https://github.com/meldgrove/backup-agent)'s when the app
-   has the `backup-agent` service); when the request names the image whose
-   [signature](#signatures) the updater checked, the pulled image must be
-   that one, or nothing changes;
+   has the `backup-agent` service, both only
+   [when they are signed](#the-backup-agent-and-the-updater-itself)); when the
+   request names the image whose [signature](#signatures) the updater checked,
+   the pulled image must be that one, or nothing changes;
 3. dumps the database ([Before each installation](#before-each-installation));
 4. saves `.env` and writes the version to `VERSION_VARIABLE`;
 5. runs `docker compose up --detach --wait`: migrations first, then the app,
@@ -334,8 +335,9 @@ touches the updater's volume: it takes the request and reports back with
 Before it changes anything, the deploy script dumps the app's database with
 the image of the [backup agent](https://github.com/meldgrove/backup-agent) it
 has just pulled (`backup-agent dump-database`), when the app has the
-`backup-agent` service. When that pull fails, the image on the server dumps. Only servers do this; on a platform such as Coolify,
-the platform deploys.
+`backup-agent` service. When that pull fails, or the new image is not signed,
+the image on the server dumps. Only servers do this; on a platform such as
+Coolify, the platform deploys.
 
 - The dump is
   `/var/backups/meldgrove-updater/<project>/<project>-<version before>-<UTC time>.dump`,
@@ -505,6 +507,34 @@ Older version-pinning scripts ignore the digest and pull the exact version
 tag. Refresh the host setup to enable digest checks. A platform such as
 Coolify pulls its own tag. The updater checks the image just before calling
 the deploy link, but the tag can still move before the platform pulls it.
+
+### The backup agent and the updater itself
+
+The apps' Compose files name moving tags for these two images, such as
+`ghcr.io/meldgrove/backup-agent:0.1`, so that their fixes arrive with the
+next app update. On a server, before each installation, the running updater
+finds the digest behind each tag in the Compose files and checks it as `updater verify-image` does:
+the release workflow must have signed it for `meldgrove/backup-agent` or
+`meldgrove/updater`. The server pulls that digest and gives it the tag, and
+both the dump and `docker compose up` use it without pulling the tag again.
+
+- When the check fails or cannot run, the server keeps the image it has, and
+  the app update goes on. The journal says why
+  (`journalctl -u meldgrove-updater-<project>.service`).
+- When the server has no image under that tag, the installation fails before
+  anything changes: Docker Compose would otherwise pull it unchecked.
+- Any registry counts when the name ends in `meldgrove/backup-agent` or
+  `meldgrove/updater`, such as a mirror, which must hold the attestations too.
+
+**Not checked:** an own build under another name, which is pulled as it is; an
+image that is on the server already; an image that you pull by hand
+(`docker compose pull`, `up --pull always`, also in the host setup); an older
+signed release that the tag points to; and anything on a platform such as
+Coolify, which pulls these images itself. Host setups written by updater 0.3.1
+or older do not check these two images: write and run the
+[host setup](#debian-and-similar-systems) again after a later release.
+
+### Limits
 
 **What it protects against:** an image tag overwritten or added on GHCR
 outside the release workflow, for example with a leaked token that may
@@ -717,7 +747,9 @@ Asking the host to install 0.2.4.
 The app launchers come from `installer/export.sh <reviewed commit>`.
 Run it in this repository, save its output as `meldgrove` in each app,
 make it executable and pin the same commit in the app CI checkout of
-this repository. Run `python3 -B -m unittest discover -s test` here.
+this repository. After a release that changes `host-setup.sh`, do this for
+every app: `install` and `repair` accept only the script whose hash the
+launcher's `installer/cli.py` names. Run `python3 -B -m unittest discover -s test` here.
 App CI runs `test/guided.py` on a disposable Linux runner with the app
 image, PostgreSQL, a local registry and systemd. The test removes its
 own updater container and checks that repair preserves Manual only.
