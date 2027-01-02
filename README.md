@@ -526,6 +526,9 @@ both the dump and `docker compose up` use it without pulling the tag again.
 - The tag must [name the version](#signatures) of the signed image, and the
   server never replaces an image with an older version: a signature does not
   expire, and an older updater may check less.
+- To go back on purpose, name the exact version, such as `0.3.2` instead of
+  `0.3`: in `compose.yaml`, or as `UPDATER_VERSION` in `.env` where the app's
+  file reads it. Then run `docker compose up -d updater`.
 - When the check fails or cannot run, the server keeps the image it has, and
   the app update goes on. The journal says why
   (`journalctl -u meldgrove-updater-<project>.service`).

@@ -165,7 +165,9 @@ def start(action, service):
     script = run("docker", "compose", "exec", "-T", "updater", "updater", "host-setup",
                  error="Cannot read host setup. Check the updater image.")
     if hashlib.sha256(script.encode()).hexdigest() != HOST_SETUP:
-        raise ValueError("Unrecognised host setup script. Check the updater and installer versions.")
+        raise ValueError("Unrecognised host setup script: this launcher is for another updater version. "
+                         "Nothing changed in the server's update scripts. Use compose.yaml and meldgrove "
+                         "from the same app release, start the stack, then run repair.")
     run("sh", "-s", stdin=script, error="Host setup failed. Check systemd, Docker and the trigger volume.")
 
 
