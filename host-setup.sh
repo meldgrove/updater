@@ -85,6 +85,7 @@ if [ "$action" = remove ]; then
   fi
   if ! ls "$units"/meldgrove-updater-*.path > /dev/null 2>&1; then
     rm -rf "$lib"
+    rm -f /var/lib/meldgrove-updater/.lock
     rmdir /var/lib/meldgrove-updater 2> /dev/null || true
   fi
   echo "Automatic updates of $project are off."
@@ -110,7 +111,7 @@ cat > "$deploy.new" << 'EOF'
 # the version to the variable VERSION_VARIABLE (from the updater's
 # environment) in the env file, and docker compose up --wait. When the
 # request names a digest (the image whose signature the updater checked),
-# the pulled image must be that one, or nothing changes. The images of the
+# exactly that image is pulled, wherever its tag points now. The images of the
 # backup agent and of the updater itself follow moving tags: what the
 # registry has there runs only when Meldgrove's release workflow signed it;
 # otherwise the server keeps the image it has. When the app does not start,
@@ -196,6 +197,12 @@ has_agent() {
   { compose "$@" config --services 2> /dev/null || compose "$@" config --no-interpolate --services 2> /dev/null; } |
     grep -x backup-agent > /dev/null
 }
+# older <version> <version>: whether the first is older than the second. To
+# sort -V, ~ comes before everything: a candidate before its release.
+older() {
+  [ "$1" != "$2" ] &&
+    [ "$(printf '%s\n' "$1" "$2" | tr - '~' | sort -V | head -n 1)" = "$(printf '%s\n' "$1" | tr - '~')" ]
+}
 # Whether an image below was checked. Docker Compose must then start the
 # local image and pull no tag again, also with pull_policy: always.
 checked=false
@@ -203,6 +210,8 @@ checked=false
 # ghcr.io/meldgrove/backup-agent:0.1. The running updater finds the digest
 # behind the tag and checks that the release workflow signed it for the
 # repository; the server pulls that digest and names it with the tag.
+# A signature does not expire: a tag moved back to an older release would
+# bring back its known bugs, so the server never replaces a newer version.
 # Otherwise the server keeps the image it has; fails when it has none, since
 # Docker Compose would then pull the tag unchecked.
 pull_checked() {
@@ -218,6 +227,13 @@ pull_checked() {
       updater verify-image "$1" --repo "$2" 2>&1) && signed=true || signed=false
   fi
   found=$(printf '%s\n' "$answer" | sed -n 's/^signed: .* (\(sha256:[0-9a-f]\{64\}\)) is .*/\1/p' | head -n 1)
+  has=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$1" 2> /dev/null) || has=""
+  offered=$(printf '%s\n' "$answer" | sed -n 's/^signed: .* (sha256:[0-9a-f]\{64\}) is \([0-9][0-9A-Za-z.-]*\), signed by .*/\1/p' | head -n 1)
+  if [ "$signed" = true ] && printf '%s\n' "$has" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?' &&
+    { [ -z "$offered" ] || older "$offered" "$has"; }; then
+    signed=false
+    answer="Its tag points to ${offered:-an image without version}, which is older than $has on this server."
+  fi
   if [ "$signed" = true ] && [ -n "$found" ]; then
     if answer=$(docker pull --quiet "$source@$found" 2>&1) &&
       case $1 in *@*) ;; *) answer=$(docker tag "$source@$found" "$1" 2>&1) ;; esac; then
@@ -317,10 +333,13 @@ finish() {
   echo "Could not report the result to the updater." >&2
 }
 # last_error <log>: the line of a docker compose log that says what failed.
+# When Docker Compose cannot read .env, it repeats the line, maybe with a
+# password in it. This message goes to the app, so it names only the place.
 last_error() {
   line=$(grep -iE 'error|unhealthy|did not|didn.t|failed|exited|invalid|required|not found|denied' "$1" | tail -n 1)
   [ -n "$line" ] || line=$(tail -n 1 "$1")
-  printf '%s' "$line"
+  printf '%s' "$line" |
+    sed -E 's/(failed to read [^:]*:( line [0-9]+:)?).*/\1 Docker Compose cannot read this file. See docker compose config on the server./'
 }
 
 case "$manual" in
@@ -348,12 +367,13 @@ case ${name##*/} in *:*) repository=${name%:*} before=${name##*:} ;; *) reposito
 # Compose resolves a tag with an attached digest by digest alone. Retain
 # the exact version for the updater and the digest for future deployments.
 pin=$version
-pull=$repository:$version
-if [ -n "$manual" ]; then
-  pin=$version@$digest
-  pull=$repository@$digest
-fi
+[ -z "$manual" ] || pin=$version@$digest
 target=$repository:$pin
+# The image whose signature the updater checked, by its digest: its tag may
+# have moved since. Pulling the tag would also leave an unchecked image under
+# it on the server, which another project of the same app could start.
+pull=$repository:$version
+[ -z "$digest" ] || pull=$repository@$digest
 
 # The env file to change: the last one that sets the variable (Compose reads
 # them in order), else the first, else .env.
@@ -430,14 +450,7 @@ if ! docker pull --quiet "$pull" > "$log" 2>&1; then
   finish failed "Could not download $target: $(last_error "$log")"
   exit 1
 fi
-# The tag may have moved since the updater checked the image's signature:
-# then the pulled image is another one, and nothing changes.
 if [ -n "$digest" ]; then
-  pulled=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$pull" 2> /dev/null | sed -n 's/^.*@//p')
-  if ! printf '%s\n' "$pulled" | grep -Fx "$digest" > /dev/null; then
-    finish failed "The image $target on the registry is not the one whose signature the updater checked ($digest): its tag moved after the check. Nothing was changed. Ask the maintainers."
-    exit 1
-  fi
   echo "$target is $digest, the image whose signature the updater checked."
 fi
 if ! pull_service updater meldgrove/updater "$@" ||
@@ -505,6 +518,20 @@ else
   fi
 fi
 
+# Until this script ends, no other installation on this server removes images
+# of its app: Docker Compose would pull a missing one again by its tag,
+# unchecked. Installations share the lock, so none waits for another; only
+# the cleanup below needs it alone, for a moment, or leaves the images.
+lock=/var/lib/meldgrove-updater/.lock
+(umask 077 && : >> "$lock")
+exec 9< "$lock"
+flock --shared --timeout 60 9 || echo "Could not lock $lock; installing without it." >&2
+# Docker Compose starts a Stable release by its tag. When the image was
+# removed since the pull, this fails.
+if [ -n "$digest" ] && [ -z "$manual" ] && ! docker tag "$pull" "$target" > "$log" 2>&1; then
+  finish failed "Could not name the image $target: $(last_error "$log")"
+  exit 1
+fi
 # Every assignment of the variable gets the version; it is added when missing.
 cp "$env_file" "$state/env.before"
 awk -v name="$variable" -v value="$pin" '
@@ -537,11 +564,14 @@ progress starting
 if restart "$@"; then
   cat "$log"
   finish installed ""
+  # While another installation starts its app, the next one cleans up.
+  flock --exclusive --nonblock 9 || exit 0
   # Keep this version and the one before; remove older images of the app. A
-  # development build is pulled by digest, so its image has no tag. Docker
-  # keeps an image that a container still uses.
+  # development build is pulled by digest, so its image has no tag, and
+  # Docker's older image store lists it only with --all. Docker keeps an
+  # image that a container still uses.
   case $image in *@*) before_digest=${image##*@} ;; *) before_digest="" ;; esac
-  docker image ls --digests "$repository" --format '{{.Tag}} {{.Digest}}' | while read -r tag old; do
+  docker image ls --all --digests "$repository" --format '{{.Tag}} {{.Digest}}' | while read -r tag old; do
     case $tag in
       "$version" | "$before") ;;
       '<none>')

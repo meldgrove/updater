@@ -310,7 +310,7 @@ touches the updater's volume: it takes the request and reports back with
    has the `backup-agent` service, both only
    [when they are signed](#the-backup-agent-and-the-updater-itself)); when the
    request names the image whose [signature](#signatures) the updater checked,
-   the pulled image must be that one, or nothing changes;
+   the server pulls exactly that one;
 3. dumps the database ([Before each installation](#before-each-installation));
 4. saves `.env` and writes the version to `VERSION_VARIABLE`;
 5. runs `docker compose up --detach --wait`: migrations first, then the app,
@@ -367,17 +367,27 @@ To restore a dump, as root in the app's folder:
 
    ```sh
    docker compose run --rm -T --no-deps --entrypoint sh backup-agent -c '
-     pg_restore --clean --if-exists --no-owner --file=/tmp/restore.sql &&
-     psql --dbname="$DATABASE_URL" --single-transaction --set=ON_ERROR_STOP=1 --quiet --output=/dev/null \
+     url() { printf %s "$DATABASE_URL" | sed -nE "$1"; }
+     password=$(url "s#^[^:]+://[^:/?@]*:([^/?@]*)@.*#\1#p" | sed "s/[\\\\]/&&/g; s/%/\\\\x/g")
+     [ -z "$password" ] || export PGPASSWORD="$(printf %b "$password")"
+     sql=$(mktemp) && trap "rm -f $sql" EXIT
+     pg_restore --clean --if-exists --no-owner --file="$sql" &&
+     psql --dbname="$(url "s#^([^:]+://[^:/?@]*):[^/?@]*@#\1@#;p")" --single-transaction --set=ON_ERROR_STOP=1 --quiet --output=/dev/null \
        --command="SET client_min_messages = warning; DROP SCHEMA public CASCADE;
          CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC;" \
-       --file=/tmp/restore.sql' < /var/backups/meldgrove-updater/<project>/<dump>
+       --file="$sql"' < /var/backups/meldgrove-updater/<project>/<dump>
    ```
 
-   It empties the schema `public`, so tables that the newer version added
-   go as well, then restores the dump; all in one transaction. When anything
-   fails, the database stays as it was. It needs PostgreSQL 15 or newer and
-   a `DATABASE_URL` whose user owns the database.
+   The first lines move the password from the URL to `PGPASSWORD`, so that it
+   shows in no process list. A password in a parameter (`?password=`) or with
+   an unencoded `?` stays; then use step 2 of the agent's
+   [Restore](https://github.com/meldgrove/backup-agent#restore), which asks
+   for it. The command empties the schema `public`, so tables that the newer
+   version added go as well, and restores the dump; all in one transaction.
+   When anything fails, the database stays as it was. It needs PostgreSQL 17
+   or newer, a `DATABASE_URL` whose user owns the database, and room in the
+   container's `/tmp` for the dump as SQL. For PostgreSQL 15 and 16, restore
+   it as that same step describes.
 3. Start the version that wrote the dump, the one in its name:
    `docker compose up -d`. After a rollback, `.env` names it already;
    otherwise set the version variable in `.env` back to it first, or the
@@ -490,13 +500,13 @@ the TUF repository does not answer, the cache serves while it is valid
 `tuf-repo-cdn.sigstore.dev` besides the registry.
 
 **On a server,** the request names the digest whose signature was checked
-(`digest=sha256:…`), and the deploy script installs only that image: when
-the pulled image is another one, the installation fails with "its tag moved
-after the check" before it dumps the database or changes `.env`; Docker
-Compose then starts the image it checked without pulling the tag again, also
-for a service with `pull_policy: always`. Servers
-get this when their host setup is written again from updater 0.2.5 or later
-(as root in the app's folder):
+(`digest=sha256:…`), and the deploy script pulls that digest, never the tag:
+a tag that moves after the check changes nothing. When the registry no longer
+has that image, the installation fails before it dumps the database or
+changes `.env`. Docker Compose then starts the image without pulling its tag,
+also for a service with `pull_policy: always`. Host setups written by updater
+0.2.5 to 0.3.2 pull the tag and refuse another image. Write the host setup
+again after an update of the updater (as root in the app's folder):
 
 ```sh
 docker compose run --rm -T --pull always updater host-setup > updater-setup.sh
@@ -518,6 +528,12 @@ the release workflow must have signed it for `meldgrove/backup-agent` or
 `meldgrove/updater`. The server pulls that digest and gives it the tag, and
 both the dump and `docker compose up` use it without pulling the tag again.
 
+- The tag must [name the version](#signatures) of the signed image, and the
+  server never replaces an image with an older version: a signature does not
+  expire, and an older updater may check less.
+- To go back on purpose, name the exact version, such as `0.3.2` instead of
+  `0.3`: in `compose.yaml`, or as `UPDATER_VERSION` in `.env` where the app's
+  file reads it. Then run `docker compose up -d updater`.
 - When the check fails or cannot run, the server keeps the image it has, and
   the app update goes on. The journal says why
   (`journalctl -u meldgrove-updater-<project>.service`).
@@ -528,9 +544,8 @@ both the dump and `docker compose up` use it without pulling the tag again.
 
 **Not checked:** an own build under another name, which is pulled as it is; an
 image that is on the server already; an image that you pull by hand
-(`docker compose pull`, `up --pull always`, also in the host setup); an older
-signed release that the tag points to; and anything on a platform such as
-Coolify, which pulls these images itself. Host setups written by updater 0.3.1
+(`docker compose pull`, `up --pull always`, also in the host setup); and
+anything on a platform such as Coolify, which pulls these images itself. Host setups written by updater 0.3.1
 or older do not check these two images: write and run the
 [host setup](#debian-and-similar-systems) again after a later release.
 
@@ -570,8 +585,9 @@ docker run --rm ghcr.io/meldgrove/updater:0.3 verify-image ghcr.io/meldgrove/han
 
 `IMAGE@sha256:…` checks a digest; without `--repo`, the line names the
 repository. A tag that is a version must point to the signed image of that
-version. `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` sign in to a private
-registry.
+version, and the tag of a series (`0.3`) or `latest` to a final release that
+it reaches: `0.3` pointing to the signed image of `0.2.4` is not valid.
+`REGISTRY_USERNAME` and `REGISTRY_PASSWORD` sign in to a private registry.
 
 ## Your own build
 
@@ -588,7 +604,8 @@ A fork that publishes its own images can use the updater unchanged:
   `.created` (the date the app shows, unless a GitHub Release has one) and
   `.source` (the repository).
 - When `.source` is a GitHub repository, the release notes are its GitHub
-  Release `vX.Y.Z`. `SOURCE` names another repository; `GITHUB_TOKEN` reads a private
+  Release `vX.Y.Z`. Where updates [must be signed](#signatures), they come
+  from the repository that signs instead. `SOURCE` names another repository; `GITHUB_TOKEN` reads a private
   one.
 - Its images carry no signature of Meldgrove's release workflow, so the
   updater checks none ([Signatures](#signatures)).

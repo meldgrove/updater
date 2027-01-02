@@ -25,6 +25,8 @@ pinned_unit=meldgrove-updater-$pinned
 pinned_dir=$(mktemp -d)
 # The database dumps of the pinned app before each installation.
 backups=/var/backups/meldgrove-updater/$pinned
+# While this file exists, the test holds the lock of a starting installation.
+starting=$pinned_dir/starting
 
 as_root() {
   if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
@@ -322,6 +324,10 @@ fi
 pass "the server keeps the two newest dumps"
 
 if pinned_compose exec -T updater updater channel preview > /dev/null 2>&1; then fail "accepted the old Preview channel"; fi
+# Another installation on this server is starting its app.
+touch "$starting"
+# shellcheck disable=SC2016 # the inner shell expands $0, not this one
+as_root flock --shared /var/lib/meldgrove-updater/.lock sh -c 'while [ -e "$0" ]; do sleep 0.2; done' "$starting" &
 version 1.0.4-preview.1
 version 1.0.4-rc.1
 version 1.0.4-main.1
@@ -329,6 +335,11 @@ version 1.0.4
 eventually 90 status_has '.last.version == "1.0.4" and .last.result == "installed"' || fail "the release did not install: $(status)"
 env_tag_is 1.0.4 || fail ".env has APP_TAG=$(env_tag)"
 pass "only the final release installs automatically"
+sleep 2
+docker image ls "$app" --format "{{.Tag}}" | grep -x 1.0.0 > /dev/null || fail "images were removed while another installation starts"
+rm "$starting"
+wait "$!"
+pass "no installation removes images while another one starts its app, and none waits"
 
 version 2.0.0
 eventually 30 status_has '.channel == "stable" and .attention.version == "2.0.0" and .available == null' || fail "2.0.0 is not shown as needing upgrade steps: $(status)"
@@ -355,30 +366,59 @@ registry_digest() {
   curl --silent --head --header "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
     "http://$registry/v2/app/manifests/$1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p'
 }
+# Without Docker Compose, which a broken .env stops.
+updater_exec() {
+  docker exec --interactive "$(docker ps --quiet --filter "label=com.docker.compose.project=$pinned" \
+    --filter label=com.docker.compose.service=updater)" "$@"
+}
 ask() {
-  pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
+  updater_exec sh -c 'cat > /trigger/state.json' << EOF
 {"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$1","version":"$2","digest":"$3","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
 EOF
-  pinned_compose exec -T updater sh -c "printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\n' '$1' '$2' '$3' > /trigger/.request && mv /trigger/.request /trigger/deploy"
+  updater_exec sh -c "printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\n' '$1' '$2' '$3' > /trigger/.request && mv /trigger/.request /trigger/deploy"
+}
+# point <repository> <from> <tag>: move a tag on the registry only.
+point() {
+  local type
+  type=$(curl --silent --fail --output manifest.json --write-out '%{content_type}' \
+    --header "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
+    "http://$registry/v2/$1/manifests/$2")
+  curl --silent --fail --output /dev/null --request PUT --header "Content-Type: $type" --data-binary @manifest.json \
+    "http://$registry/v2/$1/manifests/$3"
 }
 journal_count() { as_root journalctl --unit "$pinned_unit.service" --no-pager | grep -c "$1" || true; }
 newest_dump() { as_root find "$backups" -name '*.dump' -printf '%T@ %p\n' | sort -n | tail -n 1; }
 dump_before=$(newest_dump)
 ask 0a1b 2.0.0 sha256:0000000000000000000000000000000000000000000000000000000000000000
-eventually 90 journal_has "$pinned_unit.service" "failed: 2.0.0 (The image $app:2.0.0 on the registry is not the one whose signature the updater checked" ||
-  fail "a request for another digest did not fail"
+eventually 90 journal_has "$pinned_unit.service" "failed: 2.0.0 (Could not download $app:2.0.0" ||
+  fail "a request for a digest that the registry does not have did not fail"
 env_tag_is 2.0.0 || fail ".env has APP_TAG=$(env_tag) after the refused digest"
-[ "$(newest_dump)" = "$dump_before" ] || fail "the database was dumped before the digest was checked"
-pass "a request whose digest the pulled image does not have fails before the dump and before .env changes"
+[ "$(newest_dump)" = "$dump_before" ] || fail "the database was dumped before the image was there"
+pass "a request for an image that the registry does not have fails before the dump and before .env changes"
 digest=$(registry_digest 2.0.0)
+# Docker Compose repeats a line of .env that it cannot read. The app shows
+# the message, so it must not hold the value.
+cp -p .env env.good
+printf "DATABASE_URL='postgres://app:made-up-password@db/app\n" >> .env
+ask 0a1d0 2.0.0 "$digest"
+eventually 90 journal_has "$pinned_unit.service" "failed: 2.0.0 (The server has no checked image for the service updater: failed to read" ||
+  fail "a broken .env does not fail the installation"
+if updater_exec cat /trigger/result | grep made-up-password > /dev/null; then
+  fail "the message for the app holds a value of .env"
+fi
+mv env.good .env
+pass "a line of .env that Docker Compose cannot read stays out of the app's message"
 installs=$(journal_count "installed: 2.0.0")
 installed_again() { [ "$(journal_count "installed: 2.0.0")" -gt "$installs" ]; }
 # Docker Compose must start the checked image, without pulling the tag again,
 # also for services with pull_policy: always.
 awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
 mv compose.next compose.yaml
-# Nanoseconds: the refused request above pulled the tag, maybe in this very
-# second, and docker events counts whole seconds otherwise.
+# The tag moves after the updater checked the image, here and in the registry.
+checked_image=$(docker image inspect --format '{{.Id}}' "$app:2.0.0")
+point app 1.0.4 2.0.0
+docker tag "$app:1.0.4" "$app:2.0.0"
+# Nanoseconds: docker events counts whole seconds otherwise.
 sed -i 's/CHECK_INTERVAL: 3600$/CHECK_INTERVAL: 1/' compose.yaml
 since=$(date +%s.%N)
 ask 0a1c 2.0.0 "$digest"
@@ -386,9 +426,12 @@ eventually 120 installed_again || fail "a request with the image's digest did no
 journal_has "$pinned_unit.service" "$app:2.0.0 is $digest, the image whose signature the updater checked" || fail "the journal does not name the checked digest"
 [ "$(newest_dump)" != "$dump_before" ] || fail "no dump before the installation with a digest"
 pulls=$(docker events --since "$since" --until "$(date +%s.%N)" --filter type=image --filter event=pull --format '{{.Actor.ID}}' | grep -cx "$app:2.0.0" || true)
-[ "$pulls" = 1 ] || fail "the tag $app:2.0.0 was pulled $pulls times during the installation, not once"
+[ "$pulls" = 0 ] || fail "the tag $app:2.0.0 was pulled $pulls times during the installation"
+pinned_revision_is 2.0.0 || fail "the app followed the moved tag: $(pinned_revision)"
+[ "$(docker image inspect --format '{{.Id}}' "$app:2.0.0")" = "$checked_image" ] || fail "the moved tag replaced the image on the server"
 sed -i '/^    pull_policy: always$/d' compose.yaml
-pass "a request with the pulled image's digest installs that image, without pulling the tag again; one without a digest installs as before (above)"
+point app "$digest" 2.0.0
+pass "a request with a digest installs that image although its tag moved, and never pulls the tag; one without a digest installs as before (above)"
 
 printf 'TEST_DUMP=fail\n' >> .env
 version 2.0.1
@@ -407,6 +450,9 @@ pinned_compose exec -T updater updater install 2.0.1 > /dev/null || fail "the ma
 eventually 90 status_has '.last.version == "2.0.1" and .last.result == "installed"' || fail "2.0.1 did not install: $(status)"
 eventually 15 journal_has "$pinned_unit.service" "UPDATE_BACKUP=off: no database backup" || fail "the journal does not say why there is no dump"
 pass "UPDATE_BACKUP=off installs without a dump"
+# 2.0.0 was pulled by its digest: a rollback would need it under its tag.
+sleep 2
+[ "$(docker image inspect --format '{{.Id}}' "$app:2.0.0" 2> /dev/null)" = "$checked_image" ] || fail "the image of the version before was removed"
 
 sed -i '/^TEST_DUMP=/d; /^UPDATE_BACKUP=/d' .env
 
@@ -421,20 +467,12 @@ copy_image() { python3 -I "$source_dir/test/copy_image.py" copy "$1" "$2" "$regi
 copy_image meldgrove/backup-agent 0.1.1 meldgrove/backup-agent
 copy_image meldgrove/backup-agent 0.1.2 meldgrove/backup-agent
 copy_image meldgrove/updater 0.3.0 meldgrove/backup-agent
+copy_image meldgrove/updater 0.3.0 meldgrove/updater
 copy_image meldgrove/updater 0.3.1 meldgrove/updater
 for name in "$signed_agent" "$signed_updater"; do
   printf 'FROM %s\nENV APP_VERSION=unsigned\n' "$image" | docker build --quiet --tag "$name:unsigned" - > /dev/null
   docker push --quiet "$name:unsigned" > /dev/null
 done
-# point <repository> <from> <tag>: move a tag on the registry only.
-point() {
-  local type
-  type=$(curl --silent --fail --output manifest.json --write-out '%{content_type}' \
-    --header "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
-    "http://$registry/v2/$1/manifests/$2")
-  curl --silent --fail --output /dev/null --request PUT --header "Content-Type: $type" --data-binary @manifest.json \
-    "http://$registry/v2/$1/manifests/$3"
-}
 # service_version <service>: the version that the image of its container names.
 service_version() {
   docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$(pinned_compose ps --all --quiet "$1")" 2> /dev/null |
@@ -497,6 +535,17 @@ newest_dump_is 0.1.2 || fail "the new signed agent did not write the dump"
 [ "$(service_version updater)" = 0.3.1 ] || fail "the updater runs $(service_version updater), not 0.3.1"
 pass "new signed versions of the backup agent and the updater arrive with the next update"
 
+# Signed for the same repository, but older than what the server has.
+point meldgrove/backup-agent 0.1.1 0.1
+point meldgrove/updater 0.3.0 0.3
+version 2.0.5
+eventually 90 status_has '.last.version == "2.0.5" and .last.result == "installed"' || fail "2.0.5 did not install: $(status)"
+[ "$(service_version backup-agent)" = 0.1.2 ] || fail "the agent went back to $(service_version backup-agent)"
+[ "$(service_version updater)" = 0.3.1 ] || fail "the updater went back to $(service_version updater)"
+eventually 15 journal_has "$pinned_unit.service" "the server keeps the image it has. Its tag points to 0.1.1, which is older than 0.1.2" ||
+  fail "the journal does not say that the agent's tag went back"
+pass "a tag that goes back to an older signed release does not replace the image on the server"
+
 # The compose file names a tag that the server does not have, and that points
 # to an unsigned image; the running containers still have the tag before.
 refused() {
@@ -507,12 +556,12 @@ refused() {
   version "$release"
   eventually 90 status_has ".last.version == \"$release\" and .last.result == \"failed\" and (.last.message | startswith(\"The server has no checked image for the service $service: not signed: $name:new\"))" ||
     fail "$release did not fail: $(status)"
-  env_tag_is 2.0.4 || fail ".env has APP_TAG=$(env_tag) after the refused $service"
+  env_tag_is 2.0.5 || fail ".env has APP_TAG=$(env_tag) after the refused $service"
   [ "$(newest_dump)" = "$dump_before" ] || fail "a dump was written before the refused $service"
   sed -i "s|^    image: $name:new\$|    image: $name:$tag|" compose.yaml
 }
-refused backup-agent "$signed_agent" 0.1 2.0.5
-refused updater "$signed_updater" 0.3 2.0.6
+refused backup-agent "$signed_agent" 0.1 2.0.6
+refused updater "$signed_updater" 0.3 2.0.7
 pass "a new tag in the compose file that points to an unsigned image stops the installation before anything changes"
 # The updater under test again.
 sed -i "s|^    image: $signed_updater:0.3\$|    image: $image|" compose.yaml
@@ -522,8 +571,8 @@ sed -i '/^  backup-agent:/,/^volumes:/{/^volumes:/!d}' compose.yaml
 # The final test supplies a synthetic approved job to the host. Keep
 # scheduled checks from overwriting the fixture between the two writes.
 sed -i 's/CHECK_INTERVAL: 1$/CHECK_INTERVAL: 3600/' compose.yaml
-version 2.0.7
-eventually 90 status_has '.last.version == "2.0.7" and .last.result == "installed"' || fail "2.0.7 did not install: $(status)"
+version 2.0.8
+eventually 90 status_has '.last.version == "2.0.8" and .last.result == "installed"' || fail "2.0.8 did not install: $(status)"
 eventually 15 journal_has "$pinned_unit.service" "no backup-agent service" || fail "the journal does not say that there is no agent"
 pass "an app without the backup agent installs without a dump"
 
@@ -533,7 +582,7 @@ pass "an app without the backup agent installs without a dump"
 # Compose must keep the exact image approved by the operator.
 ask_manual() {
   local id=$1 build=$2 source=$3 approved=$4
-  docker tag "$app:2.0.7" "$app:$build"
+  docker tag "$app:2.0.8" "$app:$build"
   docker push --quiet "$app:$build" > /dev/null
   pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
 {"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$id","version":"$build","digest":"$approved","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
@@ -543,27 +592,27 @@ EOF
 }
 awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
 mv compose.next compose.yaml
-version 2.0.8-main.1
-main_digest=$(registry_digest 2.0.8-main.1)
-ask_manual 0a1d 2.0.8-main.1 main "$main_digest"
+version 2.0.9-main.1
+main_digest=$(registry_digest 2.0.9-main.1)
+ask_manual 0a1d 2.0.9-main.1 main "$main_digest"
 eventually 90 status_has '.last.result == "installed" and .installedSource == "main" and .automaticBlocked != null' || fail "main did not install: $(status)"
-env_tag_is "2.0.8-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
-pinned_revision_is 2.0.8-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
-version 2.0.8-rc.1 unhealthy
-candidate_digest=$(registry_digest 2.0.8-rc.1)
-ask_manual 0a1e 2.0.8-rc.1 unstable "$candidate_digest"
-eventually 120 status_has '.last.version == "2.0.8-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
-env_tag_is "2.0.8-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
-pinned_revision_is 2.0.8-main.1 || fail "rollback started $(pinned_revision)"
+env_tag_is "2.0.9-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
+pinned_revision_is 2.0.9-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
+version 2.0.9-rc.1 unhealthy
+candidate_digest=$(registry_digest 2.0.9-rc.1)
+ask_manual 0a1e 2.0.9-rc.1 unstable "$candidate_digest"
+eventually 120 status_has '.last.version == "2.0.9-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
+env_tag_is "2.0.9-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
+pinned_revision_is 2.0.9-main.1 || fail "rollback started $(pinned_revision)"
 pass "a moved tag cannot replace an approved main build or release candidate, even on rollback"
 
 # Images pulled by digest have no tag.
-has_image() { docker image ls --digests "$app" --format '{{.Tag}} {{.Digest}}' | grep -Fx "<none> $1" > /dev/null; }
+has_image() { docker image ls --all --digests "$app" --format '{{.Tag}} {{.Digest}}' | grep -Fx "<none> $1" > /dev/null; }
 has_image "$candidate_digest" || fail "the image of the failed candidate is not on the server"
-version 2.0.8-main.2
-next_digest=$(registry_digest 2.0.8-main.2)
-ask_manual 0a1f 2.0.8-main.2 main "$next_digest"
-eventually 90 status_has '.last.version == "2.0.8-main.2" and .last.result == "installed"' || fail "the next main build did not install: $(status)"
+version 2.0.9-main.2
+next_digest=$(registry_digest 2.0.9-main.2)
+ask_manual 0a1f 2.0.9-main.2 main "$next_digest"
+eventually 90 status_has '.last.version == "2.0.9-main.2" and .last.result == "installed"' || fail "the next main build did not install: $(status)"
 candidate_gone() { ! has_image "$candidate_digest"; }
 eventually 15 candidate_gone || fail "an older image without a tag was not removed"
 has_image "$next_digest" || fail "the image of the running build was removed"

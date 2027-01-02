@@ -22,7 +22,7 @@ else:
 APPS = ("hub", "crm", "event", "helpdesk", "iam", "backup")
 ENV = Path(".env")
 # Review the host script before trusting another version to run as root.
-HOST_SETUP = "e426ea01f0119a6ef338a64807746adfb623d8993fb7fe3423667ccc3b521a33"
+HOST_SETUP = "1c00489f8d4326cd45348bface1f3ece4df98412f7662f7da653c65df9693fda"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:rc|main)\.[1-9][0-9]*@sha256:[a-f0-9]{64})?"
 
 
@@ -165,7 +165,9 @@ def start(action, service):
     script = run("docker", "compose", "exec", "-T", "updater", "updater", "host-setup",
                  error="Cannot read host setup. Check the updater image.")
     if hashlib.sha256(script.encode()).hexdigest() != HOST_SETUP:
-        raise ValueError("Unrecognised host setup script. Check the updater and installer versions.")
+        raise ValueError("Unrecognised host setup script: this launcher is for another updater version. "
+                         "Nothing changed in the server's update scripts. Use compose.yaml and meldgrove "
+                         "from the same app release, start the stack, then run repair.")
     run("sh", "-s", stdin=script, error="Host setup failed. Check systemd, Docker and the trigger volume.")
 
 
