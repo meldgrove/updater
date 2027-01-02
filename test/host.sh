@@ -25,6 +25,8 @@ pinned_unit=meldgrove-updater-$pinned
 pinned_dir=$(mktemp -d)
 # The database dumps of the pinned app before each installation.
 backups=/var/backups/meldgrove-updater/$pinned
+# While this file exists, the test holds the lock of a starting installation.
+starting=$pinned_dir/starting
 
 as_root() {
   if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
@@ -322,6 +324,10 @@ fi
 pass "the server keeps the two newest dumps"
 
 if pinned_compose exec -T updater updater channel preview > /dev/null 2>&1; then fail "accepted the old Preview channel"; fi
+# Another installation on this server is starting its app.
+touch "$starting"
+# shellcheck disable=SC2016 # the inner shell expands $0, not this one
+as_root flock --shared /var/lib/meldgrove-updater/.lock sh -c 'while [ -e "$0" ]; do sleep 0.2; done' "$starting" &
 version 1.0.4-preview.1
 version 1.0.4-rc.1
 version 1.0.4-main.1
@@ -329,6 +335,11 @@ version 1.0.4
 eventually 90 status_has '.last.version == "1.0.4" and .last.result == "installed"' || fail "the release did not install: $(status)"
 env_tag_is 1.0.4 || fail ".env has APP_TAG=$(env_tag)"
 pass "only the final release installs automatically"
+sleep 2
+docker image ls "$app" --format "{{.Tag}}" | grep -x 1.0.0 > /dev/null || fail "images were removed while another installation starts"
+rm "$starting"
+wait "$!"
+pass "no installation removes images while another one starts its app, and none waits"
 
 version 2.0.0
 eventually 30 status_has '.channel == "stable" and .attention.version == "2.0.0" and .available == null' || fail "2.0.0 is not shown as needing upgrade steps: $(status)"
@@ -403,9 +414,10 @@ installed_again() { [ "$(journal_count "installed: 2.0.0")" -gt "$installs" ]; }
 # also for services with pull_policy: always.
 awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
 mv compose.next compose.yaml
-# The tag moves after the updater checked the image.
+# The tag moves after the updater checked the image, here and in the registry.
 checked_image=$(docker image inspect --format '{{.Id}}' "$app:2.0.0")
 point app 1.0.4 2.0.0
+docker tag "$app:1.0.4" "$app:2.0.0"
 # Nanoseconds: docker events counts whole seconds otherwise.
 sed -i 's/CHECK_INTERVAL: 3600$/CHECK_INTERVAL: 1/' compose.yaml
 since=$(date +%s.%N)

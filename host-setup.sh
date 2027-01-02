@@ -85,6 +85,7 @@ if [ "$action" = remove ]; then
   fi
   if ! ls "$units"/meldgrove-updater-*.path > /dev/null 2>&1; then
     rm -rf "$lib"
+    rm -f /var/lib/meldgrove-updater/.lock
     rmdir /var/lib/meldgrove-updater 2> /dev/null || true
   fi
   echo "Automatic updates of $project are off."
@@ -450,11 +451,6 @@ if ! docker pull --quiet "$pull" > "$log" 2>&1; then
   exit 1
 fi
 if [ -n "$digest" ]; then
-  # Docker Compose starts a Stable release by its tag.
-  if [ -z "$manual" ] && ! docker tag "$pull" "$target" > "$log" 2>&1; then
-    finish failed "Could not name the image $target: $(last_error "$log")"
-    exit 1
-  fi
   echo "$target is $digest, the image whose signature the updater checked."
 fi
 if ! pull_service updater meldgrove/updater "$@" ||
@@ -522,6 +518,20 @@ else
   fi
 fi
 
+# Until this script ends, no other installation on this server removes images
+# of its app: Docker Compose would pull a missing one again by its tag,
+# unchecked. Installations share the lock, so none waits for another; only
+# the cleanup below needs it alone, for a moment, or leaves the images.
+lock=/var/lib/meldgrove-updater/.lock
+(umask 077 && : >> "$lock")
+exec 9< "$lock"
+flock --shared --timeout 60 9 || echo "Could not lock $lock; installing without it." >&2
+# Docker Compose starts a Stable release by its tag. When the image was
+# removed since the pull, this fails.
+if [ -n "$digest" ] && [ -z "$manual" ] && ! docker tag "$pull" "$target" > "$log" 2>&1; then
+  finish failed "Could not name the image $target: $(last_error "$log")"
+  exit 1
+fi
 # Every assignment of the variable gets the version; it is added when missing.
 cp "$env_file" "$state/env.before"
 awk -v name="$variable" -v value="$pin" '
@@ -554,6 +564,8 @@ progress starting
 if restart "$@"; then
   cat "$log"
   finish installed ""
+  # While another installation starts its app, the next one cleans up.
+  flock --exclusive --nonblock 9 || exit 0
   # Keep this version and the one before; remove older images of the app. A
   # development build is pulled by digest, so its image has no tag. Docker
   # keeps an image that a container still uses.
