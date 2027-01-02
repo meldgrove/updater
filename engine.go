@@ -176,11 +176,7 @@ func (e *Engine) start() {
 	if i := e.state.Install; i != nil {
 		dropped := !e.state.pendingAllowed() && os.Remove(e.path("deploy")) == nil
 		if dropped || e.cancelled(i) {
-			if i.Legacy {
-				e.state.InstalledDigest = i.Previous
-			}
-			e.state.Last = &Last{Version: i.Version, Result: "failed", Message: "Cancelled an invalid or outdated update request. Check for updates again.", FinishedAt: e.now()}
-			e.state.Install = nil
+			e.rejected(i, "Cancelled an invalid or outdated update request. Check for updates again.")
 		}
 	}
 	switch e.state.Channel {
@@ -988,6 +984,18 @@ func (e *Engine) cancelled(i *Install) bool {
 	return i.ID != "" && fields["id"] == i.ID
 }
 
+// rejected ends an installation whose request the host refused. That says
+// nothing about the version, of which nothing was pulled or started: it is
+// not marked as failed, and the next check may ask again. Locked; not saved.
+func (e *Engine) rejected(i *Install, message string) {
+	if i.Legacy {
+		e.state.InstalledDigest = i.Previous
+	}
+	e.once("rejected "+i.Version, 24*time.Hour, "The host did not accept the request to install %s, so nothing was installed. An automatic update can be asked for again at the next check.", i.Version)
+	e.state.Last = &Last{Version: i.Version, Result: "failed", Message: message, FinishedAt: e.now()}
+	e.state.Install = nil
+}
+
 // pollHost follows an installation on the host: its stage and its result.
 func (e *Engine) pollHost() {
 	e.mu.Lock()
@@ -998,7 +1006,8 @@ func (e *Engine) pollHost() {
 	}
 	pending := exists(e.path("deploy"))
 	if !pending && e.cancelled(install) {
-		e.finish(Last{Version: install.Version, Result: "failed", Message: "The request no longer matches the approved build. Check for updates again.", FinishedAt: e.now()})
+		e.rejected(install, "The request no longer matches the approved build. Check for updates again.")
+		e.save()
 		return
 	}
 	age := e.now().Sub(install.StartedAt)

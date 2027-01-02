@@ -751,7 +751,8 @@ Asking the host to install 0.2.4.
   spans midnight.
 - **Failures:** a version that did not install is not installed again
   automatically; a newer one is. If no server picks up a request within 10
-  minutes, the updater takes it back and asks again at the next check. With
+  minutes, or the server refuses a request that was changed or damaged,
+  nothing was installed, and the updater asks again at the next check. With
   a platform, the updater only knows that the deploy link accepted the call;
   the platform's notifications report failed deployments.
 - **Privileges:** the updater runs as `nobody` without the Docker socket. Its

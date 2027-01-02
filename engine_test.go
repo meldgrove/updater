@@ -979,3 +979,68 @@ func TestDeployment(t *testing.T) {
 		}
 	}
 }
+
+// The host refuses a request that was changed in the volume. That says
+// nothing about the version: each check asks again, once, with and without a
+// restart before the updater sees the refusal.
+func TestARefusedRequestIsAskedAgain(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			h := newHarness(t, nil, time.Time{})
+			h.registry.set("0.2.0", "0.2.1")
+			h.watch(2)
+			h.engine.start()
+			h.cycle()
+			for range 5 {
+				if h.request()["version"] != "0.2.1" {
+					t.Fatalf("did not ask for 0.2.1: %v", h.request())
+				}
+				if err := os.WriteFile(h.engine.path("deploy"), []byte("protocol=2\nid=changed\nversion=9.9.9\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if hostCommand(h.trigger, []string{"host-request"}) != 0 {
+					t.Fatal("host-request failed")
+				}
+				if restart {
+					// A new process, which remembers only what the volume holds.
+					before := h.engine
+					h.engine = NewEngine(before.cfg, before.logf)
+					h.engine.now, h.engine.hostname = before.now, before.hostname
+					h.engine.start()
+				}
+				h.engine.pollHost()
+				h.engine.pollHost()
+				s := h.status()
+				if s.Installing != nil || s.Last == nil || s.Last.Result != "failed" || len(h.engine.state.Failed) != 0 {
+					t.Fatalf("after the refusal: installing %v, last %v, failed %v", s.Installing, s.Last, h.engine.state.Failed)
+				}
+				if h.request() != nil {
+					t.Fatal("asked again before the next check")
+				}
+				if wait := h.engine.nextCheck(); wait != h.engine.cfg.Interval {
+					t.Fatalf("the next check comes after %v, not %v", wait, h.engine.cfg.Interval)
+				}
+				h.clock = h.clock.Add(h.engine.cfg.Interval)
+				h.cycle()
+			}
+			count := func(part string) (n int) {
+				for _, line := range h.logs {
+					if strings.Contains(line, part) {
+						n++
+					}
+				}
+				return n
+			}
+			lines := 1 // a day
+			if restart {
+				lines = 5 // one for each start
+			}
+			if n := count("did not accept the request"); n != lines {
+				t.Errorf("logged five refusals in %d lines, not %d", n, lines)
+			}
+			if n := count("Asking the host to install"); n != 6 {
+				t.Errorf("asked %d times in six checks", n)
+			}
+		})
+	}
+}
