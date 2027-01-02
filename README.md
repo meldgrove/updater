@@ -589,7 +589,8 @@ A fork that publishes its own images can use the updater unchanged:
   `.created` (the date the app shows, unless a GitHub Release has one) and
   `.source` (the repository).
 - When `.source` is a GitHub repository, the release notes are its GitHub
-  Release `vX.Y.Z`. `SOURCE` names another repository; `GITHUB_TOKEN` reads a private
+  Release `vX.Y.Z`. Where updates [must be signed](#signatures), they come
+  from the repository that signs instead. `SOURCE` names another repository; `GITHUB_TOKEN` reads a private
   one.
 - Its images carry no signature of Meldgrove's release workflow, so the
   updater checks none ([Signatures](#signatures)).

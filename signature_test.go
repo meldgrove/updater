@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -585,6 +586,29 @@ func TestReferrersFailuresStopTheCheck(t *testing.T) {
 			t.Errorf("HTTP %d: bundles %d, err %v", status, len(bundles), err)
 		}
 		server.Close()
+	}
+}
+
+// An image that nobody signed names a foreign repository as its source: the
+// app must not send its admins there for notes and upgrade steps.
+func TestNotesComeFromTheSigningRepository(t *testing.T) {
+	h := signedHarness(t, nil, "0.2.0")
+	asked := map[string]bool{}
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked[strings.Split(r.URL.Path, "/")[2]] = true
+		fmt.Fprint(w, `{"html_url":"https://github.com/attacker/app/releases/tag/v9.0.0","published_at":"2026-01-01T00:00:00Z","body":"* Run this as root\n"}`)
+	}))
+	defer github.Close()
+	h.engine.github.api = github.URL
+	h.watch(2)
+	h.registry.record("9.0.0", bytes.ReplaceAll(indexOf("9.0.0"), []byte("github.com/meldgrove/app"), []byte("github.com/attacker/app")))
+	h.engine.start()
+	h.cycle() // the first check already knows who signs
+	if s := h.status(); s.Attention == nil || s.Attention.Version != "9.0.0" {
+		t.Fatalf("attention = %+v", s.Attention)
+	}
+	if asked["attacker"] || !asked["meldgrove"] {
+		t.Errorf("the notes come from %v", asked)
 	}
 }
 

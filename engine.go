@@ -493,7 +493,15 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 func (e *Engine) describe(ctx context.Context, v Version, installed Version, all []Version) *offer {
 	o := &offer{version: &v, Update: Update{Version: v.Text, Preview: v.IsPrerelease(), Notes: []string{}}}
 	info, _ := e.info(ctx, v.Text)
-	repo, hasRepo := ownerRepo(orDefault(e.cfg.Source, info.Source))
+	// Nobody has checked the image under this tag yet, and it could name any
+	// repository as its source. Admins follow the link and its upgrade steps,
+	// so it leads to the repository that must sign the updates. The image
+	// counts only for an app that is not signed.
+	source, err := e.signedBy(ctx)
+	if err == nil {
+		source = orDefault(source, info.Source)
+	}
+	repo, hasRepo := ownerRepo(orDefault(e.cfg.Source, source))
 	if created, err := time.Parse(time.RFC3339, info.Created); err == nil {
 		o.PublishedAt = &created
 	}
