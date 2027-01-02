@@ -482,6 +482,45 @@ func TestWindowDefersAutomaticInstalls(t *testing.T) {
 	}
 }
 
+// The cooldown ends in the evening, the window opens at night: the app shows
+// that time, and the release installs then, not a minute before.
+func TestTheShownTimeIsWhenItInstalls(t *testing.T) {
+	h := newHarness(t, map[string]string{"COOLDOWN": "1d", "WINDOW": "02:00-05:00", "TZ": "Europe/Berlin"}, time.Date(2026, 11, 18, 20, 0, 0, 0, time.UTC))
+	h.registry.set("0.2.0", "0.2.1")
+	h.watch(2)
+	h.engine.start()
+	h.cycle()
+	at := h.status().Available.InstallsAt
+	if at == nil || !at.Equal(time.Date(2026, 11, 20, 1, 0, 0, 0, time.UTC)) {
+		t.Fatalf("installsAt = %v, want 02:00 in Berlin after the cooldown", at)
+	}
+	for _, clock := range []time.Time{time.Date(2026, 11, 19, 21, 0, 0, 0, time.UTC), at.Add(-time.Minute)} {
+		h.clock = clock
+		h.cycle()
+		if h.request() != nil {
+			t.Fatalf("installed at %v", clock)
+		}
+	}
+	h.clock = *at
+	h.cycle()
+	if v := h.request()["version"]; v != "0.2.1" {
+		t.Fatalf("request at the time shown = %v", h.request())
+	}
+}
+
+// A release that no check has seen yet, such as right after the host setup
+// changed, waits for the next check, also without a cooldown.
+func TestAnUnseenReleaseWaitsForACheck(t *testing.T) {
+	h := newHarness(t, nil, time.Time{})
+	h.watch(2)
+	h.engine.start()
+	h.engine.now = func() time.Time { h.clock = h.clock.Add(time.Millisecond); return h.clock }
+	now := h.engine.now()
+	if _, installs := h.engine.schedule(&offer{Update: Update{Version: "0.2.1"}}, now); !installs.After(now) {
+		t.Fatal("an unseen release may install at once")
+	}
+}
+
 func TestRejectsPreviewChannel(t *testing.T) {
 	h := newHarness(t, nil, time.Time{})
 	h.registry.set("0.2.0", "0.2.1-preview.4")
@@ -910,5 +949,33 @@ func TestFailuresSurviveARolledBackAttempt(t *testing.T) {
 	s := h.status()
 	if s.Available == nil || s.Available.Version != "0.2.2" || s.Available.Failed == nil {
 		t.Fatalf("available = %+v", s.Available)
+	}
+}
+
+// What can install follows from the settings and from what the host setup
+// left in the volume: a file of protocol 2 that can pin digests, an older
+// one, or none.
+func TestDeployment(t *testing.T) {
+	const none, old, stableOnly, current = "", "project=app", "protocol=2\nproject=app", "protocol=2\nproject=app\nmanual=1"
+	for _, c := range []struct {
+		hook, variable, watched string
+		want                    deployment
+	}{
+		{"", "APP_VERSION", none, deployment{mode: "off", pinned: true}},
+		{"", "APP_VERSION", old, deployment{mode: "off", watched: true, project: "app"}},
+		{"", "APP_VERSION", stableOnly, deployment{mode: "host", watched: true, project: "app", pinned: true}},
+		{"", "APP_VERSION", current, deployment{mode: "host", watched: true, project: "app", pinned: true, digests: true}},
+		{"", "", none, deployment{mode: "off"}},
+		{"", "", current, deployment{mode: "off", watched: true, project: "app"}},
+		{"http://deploy.example", "APP_VERSION", none, deployment{mode: "platform"}},
+		{"http://deploy.example", "APP_VERSION", current, deployment{mode: "platform", watched: true, project: "app"}},
+	} {
+		h := newHarness(t, map[string]string{"DEPLOY_HOOK_URL": c.hook, "VERSION_VARIABLE": c.variable}, time.Time{})
+		if c.watched != none {
+			h.report("watched", c.watched)
+		}
+		if got := h.engine.deployment(); got != c.want {
+			t.Errorf("hook %q, variable %q, watched %q: %+v, want %+v", c.hook, c.variable, c.watched, got, c.want)
+		}
 	}
 }

@@ -99,40 +99,43 @@ func NewEngine(cfg Config, logf func(string, ...any)) *Engine {
 
 func (e *Engine) path(name string) string { return filepath.Join(e.cfg.Trigger, name) }
 
-// host tells whether a host setup watches the volume, its protocol, and the
-// Docker Compose project it serves.
-func (e *Engine) host() (watched bool, protocol int, project string) {
-	fields, ok := readFields(e.path("watched"))
-	if !ok {
-		return false, 0, ""
-	}
-	if fields["protocol"] == "2" {
-		return true, 2, fields["project"]
-	}
-	return true, 1, fields["project"]
+// deployment is what can install an update here. It follows from the settings
+// and from the file the host setup leaves in the volume, which can change at
+// any time.
+type deployment struct {
+	mode    string // host, platform or off (docs: "Modes")
+	watched bool   // a host setup watches the volume, also one that cannot install
+	project string // the Docker Compose project it serves
+	// pinned: a server installs an exact version, which its host writes to
+	// .env, now or once its host setup runs. Otherwise the tag decides.
+	pinned bool
+	// digests: the host can also keep a digest in .env, as development builds
+	// need. Older hosts of protocol 2 install only Stable releases.
+	digests bool
 }
 
-// mode: host, platform or off (docs: "Modes").
-func (e *Engine) mode() string {
-	if e.cfg.HookURL != "" {
-		return "platform"
+func (e *Engine) deployment() deployment {
+	fields, watched := readFields(e.path("watched"))
+	current := fields["protocol"] == "2"
+	d := deployment{mode: "off", watched: watched, project: fields["project"]}
+	switch {
+	case e.cfg.HookURL != "":
+		d.mode = "platform"
+	case e.cfg.VersionVariable != "":
+		d.pinned = !watched || current
+		if current {
+			d.mode = "host"
+			d.digests = fields["manual"] == "1"
+		}
 	}
-	if watched, protocol, _ := e.host(); watched && protocol == 2 && e.cfg.VersionVariable != "" {
-		return "host"
-	}
-	return "off"
+	return d
 }
 
-// pinned reports whether the host can write an exact version to .env.
-// Other installations track the tag for information. Only a platform
-// can deploy without writing an exact version.
-func (e *Engine) pinned() bool {
-	if e.cfg.HookURL != "" || e.cfg.VersionVariable == "" {
-		return false
-	}
-	watched, protocol, _ := e.host()
-	return !watched || protocol == 2
-}
+func (e *Engine) mode() string { return e.deployment().mode }
+
+func (e *Engine) pinned() bool { return e.deployment().pinned }
+
+func (e *Engine) manualSources() bool { return e.deployment().digests }
 
 func (e *Engine) save() error {
 	err := e.state.save(e.path("state.json"))
@@ -152,11 +155,7 @@ func (e *Engine) once(key string, period time.Duration, format string, args ...a
 }
 
 func (e *Engine) projectHint() string {
-	_, _, project := e.host()
-	if project == "" {
-		project = "<project>"
-	}
-	return "meldgrove-updater-" + project
+	return "meldgrove-updater-" + orDefault(e.deployment().project, "<project>")
 }
 
 // start reads the state and what is installed. Called once by Run.
@@ -351,13 +350,7 @@ func (e *Engine) check(ctx context.Context) {
 	}
 	e.checkErr = ""
 	if o := e.preferredOffer(); o != nil && o.Failed == nil && e.mode() != "off" && e.canSchedule(o) {
-		at := e.readyAt(o)
-		if now := e.now(); at.Before(now) {
-			at = now
-		}
-		if e.cfg.Window != nil {
-			at = e.cfg.Window.NextOpen(at.In(e.cfg.Location))
-		}
+		_, at := e.schedule(o, e.now())
 		at = at.UTC()
 		o.InstallsAt = &at
 	}
@@ -552,20 +545,31 @@ func limitNotes(notes []string) ([]string, int) {
 	return unique, len(unique)
 }
 
+// schedule tells when an offer may install on its own: once its cooldown is
+// over and the window is open, now at the earliest. The app shows this time,
+// and the installation follows it.
+//
 // The cooldown starts at the release date or the first registry check
 // that saw the release. A moving tag always uses the first sighting.
 // Called with the engine locked.
-func (e *Engine) readyAt(o *offer) time.Time {
-	if e.state.Channel != "stable" {
-		return e.now()
+func (e *Engine) schedule(o *offer, now time.Time) (cooled, installs time.Time) {
+	cooled = now
+	if e.state.Channel == "stable" {
+		if at := e.cooledAt(o); at.After(now) {
+			cooled = at
+		}
 	}
+	return cooled, e.cfg.Window.NextOpen(cooled.In(e.cfg.Location))
+}
+
+func (e *Engine) cooledAt(o *offer) time.Time {
 	key := o.Version
 	if o.digest != "" {
 		key = o.digest
 	}
 	seen := time.Unix(e.state.Seen[key], 0)
 	if e.state.Seen[key] == 0 {
-		seen = e.now()
+		seen = e.now() // not seen by a check yet: later than the caller's now
 	}
 	out := seen
 	if o.released != nil && e.pinned() {
@@ -709,24 +713,11 @@ func (e *Engine) canSchedule(o *offer) bool {
 	if !installed.IsPrerelease() && !stableTag(e.cfg.Tag) {
 		return false
 	}
-	switch e.state.Channel {
-	case "stable":
-		if o.version.IsPrerelease() {
-			return false
-		}
-		if !installed.IsPrerelease() {
-			return true
-		}
-	case "main":
-		if o.version.Kind != "main" {
-			return false
-		}
-	case "unstable":
-		if o.version.IsPrerelease() && o.version.Kind != "rc" {
-			return false
-		}
-	default:
+	if !installsAutomatically(e.state.Channel, *o.version) {
 		return false
+	}
+	if e.state.Channel == "stable" && !installed.IsPrerelease() {
+		return true
 	}
 	return e.manualSources() && o.compatibleDigest != ""
 }
@@ -801,15 +792,8 @@ func (e *Engine) dueVersion(ctx context.Context) *offer {
 			o = e.describe(ctx, v, *installed, all)
 		}
 		e.mu.Lock()
-		cooled := e.readyAt(o)
+		cooled, ready := e.schedule(o, now)
 		e.mu.Unlock()
-		ready := cooled
-		if e.cfg.Window != nil {
-			if ready.Before(now) {
-				ready = now
-			}
-			ready = e.cfg.Window.NextOpen(ready.In(e.cfg.Location))
-		}
 		if ready.After(now) {
 			// Wake for the earliest candidate that becomes due.
 			e.mu.Lock()

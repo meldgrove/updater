@@ -7,23 +7,15 @@ import (
 	"time"
 )
 
-// Only a host that can persist a digest in .env can install development
-// builds. Older protocol 2 hosts can still install Stable releases.
-func (e *Engine) manualSources() bool {
-	fields, ok := readFields(e.path("watched"))
-	return e.cfg.HookURL == "" && e.cfg.VersionVariable != "" && ok &&
-		fields["protocol"] == "2" && fields["manual"] == "1"
-}
-
 const waitingForStable = "Automatic updates are paused until a signed Stable release in this series includes the installed changes."
 
 // Called with the engine locked.
-func (e *Engine) automaticBlocked() *string {
+func (e *Engine) automaticBlocked(host deployment) *string {
 	if e.state.Channel == "manual" {
 		return nil
 	}
 	if e.state.Channel == "main" || e.state.Channel == "unstable" {
-		if !e.manualSources() {
+		if !host.digests {
 			return optional("This update mode needs a server that can pin a verified digest. Choose Stable or Manual or refresh the host setup.")
 		}
 		if e.installed != nil {
@@ -39,14 +31,14 @@ func (e *Engine) automaticBlocked() *string {
 			return nil
 		}
 	}
-	if watched, protocol, _ := e.host(); watched && e.cfg.HookURL == "" && (protocol != 2 || e.cfg.VersionVariable == "") {
+	if host.watched && host.mode == "off" {
 		return optional("Set VERSION_VARIABLE and run the current host setup to enable updates.")
 	}
 	switch {
 	case e.installed == nil:
 		return optional("The installed version is unknown.")
 	case e.installed.IsPrerelease():
-		if e.cfg.PinnedDigest == "" || !e.manualSources() {
+		if e.cfg.PinnedDigest == "" || !host.digests {
 			return optional("Automatic updates are paused. Pin the installed build by version and digest on a server with the current host setup.")
 		}
 		if e.available == nil || e.available.compatibleDigest == "" || e.checkErr != "" {

@@ -149,19 +149,20 @@ func serve(cfg Config, engine *Engine) int {
 	if cfg.Window != nil {
 		logf("New releases install only between %s and %s (time zone %s).", cfg.Window.Text[:5], cfg.Window.Text[6:], cfg.TimeZone)
 	}
-	switch engine.mode() {
+	host := engine.deployment()
+	switch host.mode {
 	case "platform":
 		logf("The platform deploys: the updater calls its deploy link.")
 	case "host":
 		logf("The host deploys: it watches %s.", cfg.Trigger)
 	default:
-		if watched, _, _ := engine.host(); watched {
+		if host.watched {
 			logf("Automatic updates are off: set VERSION_VARIABLE and run the current host setup again.")
 		} else {
 			logf("Automatic updates are off: DEPLOY_HOOK_URL is empty, and no host watches %s. The app still shows new releases.", cfg.Trigger)
 		}
 	}
-	if engine.pinned() {
+	if host.pinned {
 		logf("The host writes the selected version to %s.", cfg.VersionVariable)
 	}
 
