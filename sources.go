@@ -84,6 +84,7 @@ func (e *Engine) signedImage(ctx context.Context, v Version, digest string) (Ima
 	if !digestPattern.MatchString(digest) {
 		return ImageInfo{}, false
 	}
+	ahead(ctx, func(ctx context.Context) { _, _ = e.info(ctx, digest) })
 	if _, err := e.verified(ctx, digest, source); err != nil {
 		return ImageInfo{}, false
 	}
@@ -168,28 +169,33 @@ func (e *Engine) findBuilds(ctx context.Context) (main, unstable *offer) {
 			head = &v
 		}
 	}
+	if head != nil {
+		ahead(ctx, func(ctx context.Context) { e.build(ctx, *head, "") })
+	}
+	if (channel == "main" && head != nil || channel == "unstable" && candidate != nil) && (!installed.IsPrerelease() || e.cfg.PinnedDigest != "") {
+		ahead(ctx, func(ctx context.Context) { e.signedImage(ctx, *installed, e.cfg.PinnedDigest) })
+	}
 	if candidate != nil {
 		unstable = e.build(ctx, *candidate, "")
 	}
 	if head != nil {
 		main = e.build(ctx, *head, "")
 	}
+	if main != nil {
+		ahead(ctx, func(ctx context.Context) {
+			if base := e.compareBase(ctx, *installed); base != "" {
+				_, _ = e.github.Changes(ctx, e.cfg.Repository, base, main.Revision)
+			}
+		})
+	}
+	// Before the notes, which are optional and may take the rest of the time.
 	for _, o := range []*offer{main, unstable} {
 		if o != nil && o.Source == channel && o.version.Series() == installed.Series() {
 			o.compatibleDigest = e.compatibleDigest(ctx, *installed, o)
 		}
 	}
 	if main != nil {
-		base := "v" + installed.Text
-		if installed.IsPrerelease() {
-			base = ""
-			if e.cfg.PinnedDigest != "" {
-				if before, ok := e.signedImage(ctx, *installed, e.cfg.PinnedDigest); ok {
-					base = before.Revision
-				}
-			}
-		}
-		if base != "" {
+		if base := e.compareBase(ctx, *installed); base != "" {
 			main.URL = optional("https://github.com/" + e.cfg.Repository + "/compare/" + base + "..." + main.Revision)
 			if changes, err := e.github.Changes(ctx, e.cfg.Repository, base, main.Revision); err == nil {
 				main.Notes, main.Changes = limitNotes(changes)
@@ -204,6 +210,20 @@ func (e *Engine) findBuilds(ctx context.Context) (main, unstable *offer) {
 		}
 	}
 	return main, unstable
+}
+
+// compareBase is what the changes of a main build are counted from: the tag
+// or signed commit of the installed version; empty when it is not known.
+func (e *Engine) compareBase(ctx context.Context, installed Version) string {
+	if !installed.IsPrerelease() {
+		return "v" + installed.Text
+	}
+	if e.cfg.PinnedDigest != "" {
+		if before, ok := e.signedImage(ctx, installed, e.cfg.PinnedDigest); ok {
+			return before.Revision
+		}
+	}
+	return ""
 }
 
 // The two revisions must match or GitHub must confirm the earlier

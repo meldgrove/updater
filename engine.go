@@ -41,6 +41,7 @@ type Engine struct {
 	versionsSeen   []Version // the registry's versions at the last check, newest first
 	wakeAt         time.Time // a ready update waits for the window to open
 	infos          map[string]ImageInfo
+	expected       []question // what the last check asked, when it succeeded
 	logged         map[string]time.Time
 	lastMode       string
 
@@ -220,7 +221,7 @@ func imageName(image string) string {
 // Run checks once at start and then every interval, and serves requests.
 func (e *Engine) Run(ctx context.Context) {
 	e.start()
-	poll := time.NewTicker(2 * time.Second)
+	poll := time.NewTicker(500 * time.Millisecond) // reads files only during an installation
 	defer poll.Stop()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -309,7 +310,10 @@ func (e *Engine) check(ctx context.Context) {
 		}
 		e.lastMode = mode
 	}
+	expected := e.expected
 	e.mu.Unlock()
+	ctx, round := newRound(ctx)
+	round.expect(expected)
 	var err error
 	if e.pinned() {
 		err = e.checkPinned(ctx)
@@ -323,9 +327,16 @@ func (e *Engine) check(ctx context.Context) {
 	if err == nil && e.manualSources() {
 		main, unstable = e.findBuilds(ctx)
 	}
+	asked := round.end(err != nil)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.checking = false
+	// After a failure, the next check asks step by step: it comes within a
+	// minute, and GitHub allows few requests.
+	e.expected = nil
+	if err == nil {
+		e.expected = asked
+	}
 	e.main, e.unstable = main, unstable
 	if e.available != nil {
 		e.available.InstallsAt = nil
@@ -393,7 +404,9 @@ func (e *Engine) versions(ctx context.Context) ([]Version, error) {
 func (e *Engine) checkPinned(ctx context.Context) error {
 	e.mu.Lock()
 	installed := e.installed
+	failed := e.checkErr != ""
 	e.mu.Unlock()
+	e.signaturesAhead(ctx, nil)
 	if installed == nil {
 		info, err := e.info(ctx, e.cfg.Tag)
 		if err != nil {
@@ -450,8 +463,20 @@ func (e *Engine) checkPinned(ctx context.Context) error {
 	}
 	e.mu.Unlock()
 
+	// While the releases are described: the builds, and the signature of the
+	// release that may install next.
+	if e.manualSources() && !failed {
+		ahead(ctx, func(ctx context.Context) { e.findBuilds(ctx) })
+	}
+	if v, ok := Newest(newer); ok {
+		ahead(ctx, func(ctx context.Context) { e.describe(ctx, v, *installed, all) })
+	}
 	var available, attention *offer
 	if v, ok := Newest(inSeries); ok {
+		e.signaturesAhead(ctx, func(ctx context.Context) string {
+			info, _ := e.info(ctx, v.Text)
+			return info.Digest
+		})
 		available = e.describe(ctx, v, *installed, all)
 		if installed.IsPrerelease() || e.state.Channel == "unstable" {
 			available.compatibleDigest = e.compatibleDigest(ctx, *installed, available)
@@ -485,6 +510,13 @@ func (e *Engine) describe(ctx context.Context, v Version, installed Version, all
 	}
 	link := fmt.Sprintf("https://github.com/%s/releases/tag/v%s", repo, v.Text)
 	o.URL = &link
+	var releases []Version
+	for _, r := range all {
+		if !r.IsPrerelease() && r.Compare(v) <= 0 && r.Compare(installed) > 0 && len(releases) < 5 {
+			releases = append(releases, r)
+			ahead(ctx, func(ctx context.Context) { _, _ = e.github.Release(ctx, repo, r.Text) })
+		}
+	}
 	if release, err := e.github.Release(ctx, repo, v.Text); err == nil {
 		if release.URL != "" {
 			o.URL = &release.URL
@@ -496,14 +528,7 @@ func (e *Engine) describe(ctx context.Context, v Version, installed Version, all
 	}
 	// The notes of every release since the installed one, newest first.
 	var notes []string
-	count := 0
-	for _, r := range all {
-		if r.IsPrerelease() || r.Compare(v) > 0 || r.Compare(installed) <= 0 {
-			continue
-		}
-		if count++; count > 5 {
-			break
-		}
+	for _, r := range releases {
 		if release, err := e.github.Release(ctx, repo, r.Text); err == nil {
 			notes = append(notes, release.Notes...)
 		}
@@ -554,6 +579,7 @@ func (e *Engine) checkTag(ctx context.Context) error {
 	e.mu.Lock()
 	installedDigest := e.state.InstalledDigest
 	e.mu.Unlock()
+	ahead(ctx, func(ctx context.Context) { _, _ = e.versions(ctx) })
 	latest, err := e.registry.Digest(ctx, e.cfg.Tag)
 	if err != nil {
 		return err
@@ -564,6 +590,11 @@ func (e *Engine) checkTag(ctx context.Context) error {
 		e.state.InstalledDigest = latest
 		e.mu.Unlock()
 		e.logf("Current image: %s", latest)
+	}
+	if latest != installedDigest {
+		e.signaturesAhead(ctx, func(context.Context) string { return latest })
+	} else {
+		e.signaturesAhead(ctx, nil)
 	}
 	var installed *Version
 	if info, err := e.info(ctx, installedDigest); err == nil {

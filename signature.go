@@ -95,6 +95,7 @@ type Signatures struct {
 	mu       sync.Mutex
 	material root.TrustedMaterial
 	loadedAt time.Time
+	loading  *rootLoad // the load that runs now, for everyone who waits
 	// load reads the trusted root; tests replace it.
 	load func() (root.TrustedMaterial, error)
 	now  func() time.Time
@@ -161,20 +162,47 @@ func (s *Signatures) fetch() (root.TrustedMaterial, error) {
 	return nil, err
 }
 
+// rootLoad is one read of the trusted root, finished once done is closed.
+type rootLoad struct {
+	done     chan struct{}
+	material root.TrustedMaterial
+	err      error
+}
+
 // trusted is the trusted root, read again every hour: from the cache within
-// a day, then through TUF.
-func (s *Signatures) trusted() (root.TrustedMaterial, error) {
+// a day, then through TUF. Only one read runs at a time; it goes on when a
+// caller stops waiting for it.
+func (s *Signatures) trusted(ctx context.Context) (root.TrustedMaterial, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.material != nil && s.now().Sub(s.loadedAt) < time.Hour {
+		defer s.mu.Unlock()
 		return s.material, nil
 	}
-	material, err := s.load()
+	load := s.loading
+	if load == nil {
+		load = &rootLoad{done: make(chan struct{})}
+		s.loading = load
+		read := s.load
+		go func() {
+			defer close(load.done)
+			load.material, load.err = read()
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.loading = nil
+			if load.err == nil {
+				s.material, s.loadedAt = load.material, s.now()
+			}
+		}()
+	}
+	s.mu.Unlock()
+	err := waitFor(ctx, load.done)
+	if err == nil {
+		err = load.err
+	}
 	if err != nil {
 		return nil, &signatureError{signatureUnchecked, fmt.Sprintf("Sigstore's trusted root cannot be read (TUF, tuf-repo-cdn.sigstore.dev): %v", err)}
 	}
-	s.material, s.loadedAt = material, s.now()
-	return material, nil
+	return load.material, nil
 }
 
 // Verify checks an image's bundles: one of them must be SLSA provenance for
@@ -190,7 +218,7 @@ func (s *Signatures) Verify(bundles [][]byte, digest, source string) (attestatio
 	if !ok || err != nil || len(sum) != 32 {
 		return attestation{}, fmt.Errorf("%s is no image digest", digest)
 	}
-	trusted, err := s.trusted()
+	trusted, err := s.trusted(context.Background())
 	if err != nil {
 		return attestation{}, err
 	}
@@ -260,9 +288,20 @@ func (e *Engine) verified(ctx context.Context, digest, source string) (attestati
 	if ok {
 		return known, nil
 	}
+	// Read the trusted root meanwhile, when there is a signature to check.
+	ahead(ctx, func(ctx context.Context) {
+		if referrers, err := e.registry.referrers(ctx, digest); err == nil && len(referrers) > 0 {
+			_, _ = e.signatures.trusted(ctx)
+		}
+	})
 	bundles, err := e.registry.Attestations(ctx, digest)
 	if err != nil {
 		return attestation{}, err
+	}
+	if len(bundles) > 0 {
+		if _, err := e.signatures.trusted(ctx); err != nil {
+			return attestation{}, err
+		}
 	}
 	found, err := e.signatures.Verify(bundles, digest, source)
 	if err == nil && found.Source == "" {
@@ -285,29 +324,15 @@ func (e *Engine) verified(ctx context.Context, digest, source string) (attestati
 // switch the check off. A "no" is asked again each time: the attestation of
 // an image that was just published may still come.
 func (e *Engine) signedBy(ctx context.Context) (string, error) {
-	pinned := e.pinned()
 	e.mu.Lock()
 	signed := e.state.Signed
-	// The image that IMAGE names on a server (usually the installed version's
-	// tag), or the image the followed tag pointed to when it was installed.
-	reference := e.state.InstalledDigest
-	if pinned {
-		reference = orDefault(e.cfg.PinnedDigest, e.cfg.Tag)
-	}
 	e.mu.Unlock()
-	switch {
-	case signed != "":
+	if signed != "" {
 		return signed, nil
-	case reference == "":
-		return "", errors.New("the installed image is not known yet")
 	}
-	digest := reference
-	if !digestPattern.MatchString(reference) {
-		found, err := e.registry.Digest(ctx, reference)
-		if err != nil {
-			return "", err
-		}
-		digest = found
+	digest, err := e.installedDigest(ctx)
+	if err != nil {
+		return "", err
 	}
 	found, err := e.verified(ctx, digest, "")
 	if err != nil && problemOf(err) == signatureUnchecked {
@@ -323,6 +348,87 @@ func (e *Engine) signedBy(ctx context.Context) (string, error) {
 	e.save()
 	e.logf("The installed image is signed by Meldgrove's release workflow for %s: every update must be signed for it as well.", repository(found.Source))
 	return found.Source, nil
+}
+
+// installedDigest is the digest of the installed image.
+func (e *Engine) installedDigest(ctx context.Context) (string, error) {
+	pinned := e.pinned()
+	e.mu.Lock()
+	// The image that IMAGE names on a server (usually the installed version's
+	// tag), or the image the followed tag pointed to when it was installed.
+	reference := e.state.InstalledDigest
+	if pinned {
+		reference = orDefault(e.cfg.PinnedDigest, e.cfg.Tag)
+	}
+	e.mu.Unlock()
+	if reference == "" {
+		return "", errors.New("the installed image is not known yet")
+	}
+	if digestPattern.MatchString(reference) {
+		return reference, nil
+	}
+	return e.registry.Digest(ctx, reference)
+}
+
+// signaturesAhead looks at the signature of the installed image during the
+// check that will ask for it, and then at that of update, a digest that
+// answers (or nil): its installation then has less to wait for. It decides
+// nothing; signedBy and checkSignature ask again, and only a verified
+// signature is kept.
+func (e *Engine) signaturesAhead(ctx context.Context, update func(context.Context) string) {
+	round := roundOf(ctx)
+	if round == nil {
+		return
+	}
+	round.needed.Go(func() {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		e.mu.Lock()
+		source := e.state.Signed
+		if e.signature == "not-signed" {
+			update = nil // its signature does not count
+		}
+		e.mu.Unlock()
+		if update != nil {
+			// Its signature can come while the installed one is checked.
+			ahead(ctx, func(ctx context.Context) {
+				if digest := update(ctx); digestPattern.MatchString(digest) && !e.knowsSignature(digest) {
+					_, _ = e.registry.Attestations(ctx, digest)
+				}
+			})
+		}
+		if source == "" {
+			digest, err := e.installedDigest(ctx)
+			if err != nil {
+				return
+			}
+			found, err := e.verified(ctx, digest, "")
+			if err != nil {
+				return
+			}
+			source = found.Source
+		}
+		if update == nil {
+			return
+		}
+		if digest := update(ctx); digestPattern.MatchString(digest) {
+			ahead(ctx, func(ctx context.Context) { _, _ = e.info(ctx, digest) })
+			_, _ = e.verified(ctx, digest, source)
+			_, _ = e.info(ctx, digest) // wait for it: ctx ends with this function
+		}
+	})
+}
+
+// knowsSignature: a signature of the image at digest passed before.
+func (e *Engine) knowsSignature(digest string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for key := range e.verdicts {
+		if strings.HasPrefix(key, digest+" ") {
+			return true
+		}
+	}
+	return false
 }
 
 // updateSignature tells the status whether updates must be signed. When
@@ -392,7 +498,7 @@ func (e *Engine) checkSignature(ctx context.Context, o *offer) (string, error) {
 		}
 	}
 	if refusal == "" {
-		info, err := e.registry.Info(ctx, digest)
+		info, err := e.info(ctx, digest)
 		if err != nil {
 			return "", e.retry(fmt.Sprintf("%s is not installed yet: %s The updater tries again at the next check.", o.Version, err))
 		}

@@ -761,6 +761,15 @@ test/run.sh              # end to end against a local registry (Docker)
 sudo test/host.sh        # the host setup with systemd: installs, rollbacks, update modes
 ```
 
+A check needs up to some forty answers from the registry, GitHub and
+Sigstore, and nearly all its time is waiting for them. `round.go` makes
+those waits overlap: the code that decides asks one question after another,
+while the answers are on the way already. Every check asks anew. An
+installation asks step by step, without overlap, so that each answer about a
+tag or branch is newer than the step before it. A check may start a request
+early with `ahead`. For GitHub, do that only when the request is sent anyway:
+it allows 60 requests an hour without a token.
+
 ## Releases
 
 Maintainers release through Actions > Release > Run workflow, with the
