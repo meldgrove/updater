@@ -355,11 +355,16 @@ registry_digest() {
   curl --silent --head --header "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
     "http://$registry/v2/app/manifests/$1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p'
 }
+# Without Docker Compose, which a broken .env stops.
+updater_exec() {
+  docker exec --interactive "$(docker ps --quiet --filter "label=com.docker.compose.project=$pinned" \
+    --filter label=com.docker.compose.service=updater)" "$@"
+}
 ask() {
-  pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
+  updater_exec sh -c 'cat > /trigger/state.json' << EOF
 {"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$1","version":"$2","digest":"$3","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
 EOF
-  pinned_compose exec -T updater sh -c "printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\n' '$1' '$2' '$3' > /trigger/.request && mv /trigger/.request /trigger/deploy"
+  updater_exec sh -c "printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\n' '$1' '$2' '$3' > /trigger/.request && mv /trigger/.request /trigger/deploy"
 }
 # point <repository> <from> <tag>: move a tag on the registry only.
 point() {
@@ -380,6 +385,18 @@ env_tag_is 2.0.0 || fail ".env has APP_TAG=$(env_tag) after the refused digest"
 [ "$(newest_dump)" = "$dump_before" ] || fail "the database was dumped before the image was there"
 pass "a request for an image that the registry does not have fails before the dump and before .env changes"
 digest=$(registry_digest 2.0.0)
+# Docker Compose repeats a line of .env that it cannot read. The app shows
+# the message, so it must not hold the value.
+cp -p .env env.good
+printf "DATABASE_URL='postgres://app:made-up-password@db/app\n" >> .env
+ask 0a1d0 2.0.0 "$digest"
+eventually 90 journal_has "$pinned_unit.service" "failed: 2.0.0 (The server has no checked image for the service updater: failed to read" ||
+  fail "a broken .env does not fail the installation"
+if updater_exec cat /trigger/result | grep made-up-password > /dev/null; then
+  fail "the message for the app holds a value of .env"
+fi
+mv env.good .env
+pass "a line of .env that Docker Compose cannot read stays out of the app's message"
 installs=$(journal_count "installed: 2.0.0")
 installed_again() { [ "$(journal_count "installed: 2.0.0")" -gt "$installs" ]; }
 # Docker Compose must start the checked image, without pulling the tag again,

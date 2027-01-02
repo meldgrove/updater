@@ -332,10 +332,13 @@ finish() {
   echo "Could not report the result to the updater." >&2
 }
 # last_error <log>: the line of a docker compose log that says what failed.
+# When Docker Compose cannot read .env, it repeats the line, maybe with a
+# password in it. This message goes to the app, so it names only the place.
 last_error() {
   line=$(grep -iE 'error|unhealthy|did not|didn.t|failed|exited|invalid|required|not found|denied' "$1" | tail -n 1)
   [ -n "$line" ] || line=$(tail -n 1 "$1")
-  printf '%s' "$line"
+  printf '%s' "$line" |
+    sed -E 's/(failed to read [^:]*:( line [0-9]+:)?).*/\1 Docker Compose cannot read this file. See docker compose config on the server./'
 }
 
 case "$manual" in
