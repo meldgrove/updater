@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -56,17 +57,24 @@ func ownerRepo(source string) (string, bool) {
 	return parts[0] + "/" + parts[1], true
 }
 
-func (g *GitHub) get(ctx context.Context, path string, into any) error {
+func (g *GitHub) send(ctx context.Context, path string) (*http.Response, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, g.api+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	if g.token != "" {
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
-	response, err := g.client.Do(request)
+	return g.client.Do(request)
+}
+
+// get reads an answer, or shares that of an equal request in the same round.
+func (g *GitHub) get(ctx context.Context, path string, into any) error {
+	response, err := share(ctx, question{"GitHub " + path, func(ctx context.Context) (*http.Response, error) {
+		return g.send(ctx, path)
+	}})
 	if err != nil {
 		return err
 	}
@@ -79,14 +87,19 @@ func (g *GitHub) get(ctx context.Context, path string, into any) error {
 
 // remember caches answers (and failures) for six hours: release notes rarely
 // change, and GitHub allows 60 requests an hour without a token.
-func (g *GitHub) remember(key string, fetch func() (any, error)) (any, error) {
+func (g *GitHub) remember(ctx context.Context, key string, fetch func(context.Context) (any, error)) (any, error) {
 	g.mu.Lock()
 	entry, ok := g.cache[key]
 	g.mu.Unlock()
 	if ok && time.Since(entry.at) < 6*time.Hour {
 		return entry.value, entry.err
 	}
-	value, err := fetch()
+	value, err := fetch(lasting(ctx))
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
+		// The check ended without it: no failure to keep. Running out of time
+		// is one, or every check would ask a slow GitHub again.
+		return value, err
+	}
 	g.mu.Lock()
 	g.cache[key] = cached{at: time.Now(), value: value, err: err}
 	g.mu.Unlock()
@@ -95,7 +108,7 @@ func (g *GitHub) remember(key string, fetch func() (any, error)) (any, error) {
 
 // Release reads the GitHub Release of tag vX.Y.Z.
 func (g *GitHub) Release(ctx context.Context, repo, version string) (*Release, error) {
-	value, err := g.remember("release "+repo+" "+version, func() (any, error) {
+	value, err := g.remember(ctx, "release "+repo+" "+version, func(ctx context.Context) (any, error) {
 		var answer struct {
 			HTMLURL     string    `json:"html_url"`
 			PublishedAt time.Time `json:"published_at"`
@@ -115,7 +128,7 @@ func (g *GitHub) Release(ctx context.Context, repo, version string) (*Release, e
 // Changes reads the pull request titles merged between two commits or tags,
 // newest first, for a build of main.
 func (g *GitHub) Changes(ctx context.Context, repo, base, head string) ([]string, error) {
-	value, err := g.remember("compare "+repo+" "+base+" "+head, func() (any, error) {
+	value, err := g.remember(ctx, "compare "+repo+" "+base+" "+head, func(ctx context.Context) (any, error) {
 		var answer struct {
 			Commits []struct {
 				Commit struct {

@@ -29,8 +29,16 @@ type Registry struct {
 	password   string
 	client     *http.Client
 
-	mu    sync.Mutex
+	mu      sync.Mutex
+	token   string
+	renewal *renewal // the sign-in that runs now
+}
+
+// renewal is one sign-in, finished once done is closed.
+type renewal struct {
+	done  chan struct{}
 	token string
+	err   error
 }
 
 func NewRegistry(c Config) *Registry {
@@ -65,10 +73,23 @@ type ImageInfo struct {
 	UpgradeBase string // io.meldgrove.upgrade-base on the signed index
 }
 
-// do sends a request, signed in with a token or basic credentials when the
-// registry asks for it.
+// do sends a request, or shares the answer of an equal one in the same round.
 func (r *Registry) do(ctx context.Context, method, target string, accept string) (*http.Response, error) {
-	send := func() (*http.Response, error) {
+	return share(ctx, question{method + " " + target + " " + accept, func(ctx context.Context) (*http.Response, error) {
+		return r.send(ctx, method, target, accept)
+	}})
+}
+
+func (r *Registry) signedIn() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.token
+}
+
+// send sends a request, signed in with a token or basic credentials when the
+// registry asks for it.
+func (r *Registry) send(ctx context.Context, method, target string, accept string) (*http.Response, error) {
+	try := func(token string) (*http.Response, error) {
 		request, err := http.NewRequestWithContext(ctx, method, target, nil)
 		if err != nil {
 			return nil, err
@@ -76,9 +97,6 @@ func (r *Registry) do(ctx context.Context, method, target string, accept string)
 		if accept != "" {
 			request.Header.Set("Accept", accept)
 		}
-		r.mu.Lock()
-		token := r.token
-		r.mu.Unlock()
 		if strings.HasPrefix(token, "Basic ") {
 			request.Header.Set("Authorization", token)
 		} else if token != "" {
@@ -86,7 +104,8 @@ func (r *Registry) do(ctx context.Context, method, target string, accept string)
 		}
 		return r.client.Do(request)
 	}
-	response, err := send()
+	used := r.signedIn()
+	response, err := try(used)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +114,43 @@ func (r *Registry) do(ctx context.Context, method, target string, accept string)
 	}
 	challenges := response.Header.Values("WWW-Authenticate")
 	drain(response)
+	token, err := r.renew(ctx, used, challenges)
+	if err != nil {
+		return nil, err
+	}
+	return try(token)
+}
+
+// renew answers the registry's challenges with a new token, once for all
+// requests that wait for one.
+func (r *Registry) renew(ctx context.Context, refused string, challenges []string) (string, error) {
+	r.mu.Lock()
+	if r.token != refused {
+		defer r.mu.Unlock()
+		return r.token, nil
+	}
+	if running := r.renewal; running != nil {
+		r.mu.Unlock()
+		if err := waitFor(ctx, running.done); err != nil {
+			return "", err
+		}
+		return running.token, running.err
+	}
+	mine := &renewal{done: make(chan struct{})}
+	r.renewal = mine
+	r.mu.Unlock()
+	mine.token, mine.err = r.answerChallenges(ctx, challenges)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if mine.err == nil {
+		r.token = mine.token
+	}
+	r.renewal = nil
+	close(mine.done)
+	return mine.token, mine.err
+}
+
+func (r *Registry) answerChallenges(ctx context.Context, challenges []string) (string, error) {
 	token := ""
 	for _, scheme := range []string{"bearer", "basic"} {
 		for _, challenge := range challenges {
@@ -109,12 +165,9 @@ func (r *Registry) do(ctx context.Context, method, target string, accept string)
 		}
 	}
 	if token == "" {
-		return nil, errRefused
+		return "", errRefused
 	}
-	r.mu.Lock()
-	r.token = token
-	r.mu.Unlock()
-	return send()
+	return token, nil
 }
 
 var errRefused = errors.New("refused")
@@ -277,6 +330,9 @@ var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // get reads a manifest or blob (kind "manifests" or "blobs") of at most
 // limit bytes. Content named by a digest must have that digest.
 func (r *Registry) get(ctx context.Context, kind, reference, accept string, limit int64) ([]byte, *http.Response, error) {
+	if strings.HasPrefix(reference, "sha256:") {
+		ctx = lasting(ctx)
+	}
 	response, err := r.do(ctx, http.MethodGet, r.base+"/"+kind+"/"+url.PathEscape(reference), accept)
 	if err != nil || response.StatusCode != http.StatusOK {
 		if response != nil {
@@ -335,16 +391,19 @@ func (r *Registry) Info(ctx context.Context, reference string) (ImageInfo, error
 			}
 		}
 		if image.Config.Digest != "" {
-			if labels, err := r.labels(ctx, image.Config.Digest); err == nil {
-				merged := map[string]string{}
-				for k, v := range labels {
-					merged[k] = v
-				}
-				for k, v := range values {
-					merged[k] = v
-				}
-				values = merged
+			// Without them, the image would seem to name no version.
+			labels, err := r.labels(ctx, image.Config.Digest)
+			if err != nil {
+				return ImageInfo{}, err
 			}
+			merged := map[string]string{}
+			for k, v := range labels {
+				merged[k] = v
+			}
+			for k, v := range values {
+				merged[k] = v
+			}
+			values = merged
 		}
 	}
 	if strings.HasPrefix(reference, "sha256:") {
@@ -390,6 +449,12 @@ func (r *Registry) referrers(ctx context.Context, digest string) ([]descriptor, 
 		Manifests []descriptor `json:"manifests"`
 	}
 	const indexType = "application/vnd.oci.image.index.v1+json"
+	tag := strings.Replace(digest, ":", "-", 1)
+	fallback := func(ctx context.Context) ([]byte, *http.Response, error) {
+		return r.get(ctx, "manifests", tag, indexType, 4<<20)
+	}
+	// Asked at the same time, and read only when the API is missing.
+	ahead(ctx, func(ctx context.Context) { _, _, _ = fallback(ctx) })
 	response, err := r.do(ctx, http.MethodGet, r.base+"/referrers/"+digest, indexType)
 	if err != nil {
 		return nil, r.describe(r.host+"/"+r.repository+"@"+digest, nil, err)
@@ -408,8 +473,7 @@ func (r *Registry) referrers(ctx context.Context, digest string) ([]descriptor, 
 	default:
 		return nil, r.describe(r.host+"/"+r.repository+"@"+digest, response, nil)
 	}
-	tag := strings.Replace(digest, ":", "-", 1)
-	data, response, err := r.get(ctx, "manifests", tag, indexType, 4<<20)
+	data, response, err := fallback(ctx)
 	if response != nil && response.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
