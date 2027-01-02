@@ -99,40 +99,43 @@ func NewEngine(cfg Config, logf func(string, ...any)) *Engine {
 
 func (e *Engine) path(name string) string { return filepath.Join(e.cfg.Trigger, name) }
 
-// host tells whether a host setup watches the volume, its protocol, and the
-// Docker Compose project it serves.
-func (e *Engine) host() (watched bool, protocol int, project string) {
-	fields, ok := readFields(e.path("watched"))
-	if !ok {
-		return false, 0, ""
-	}
-	if fields["protocol"] == "2" {
-		return true, 2, fields["project"]
-	}
-	return true, 1, fields["project"]
+// deployment is what can install an update here. It follows from the settings
+// and from the file the host setup leaves in the volume, which can change at
+// any time.
+type deployment struct {
+	mode    string // host, platform or off (docs: "Modes")
+	watched bool   // a host setup watches the volume, also one that cannot install
+	project string // the Docker Compose project it serves
+	// pinned: a server installs an exact version, which its host writes to
+	// .env, now or once its host setup runs. Otherwise the tag decides.
+	pinned bool
+	// digests: the host can also keep a digest in .env, as development builds
+	// need. Older hosts of protocol 2 install only Stable releases.
+	digests bool
 }
 
-// mode: host, platform or off (docs: "Modes").
-func (e *Engine) mode() string {
-	if e.cfg.HookURL != "" {
-		return "platform"
+func (e *Engine) deployment() deployment {
+	fields, watched := readFields(e.path("watched"))
+	current := fields["protocol"] == "2"
+	d := deployment{mode: "off", watched: watched, project: fields["project"]}
+	switch {
+	case e.cfg.HookURL != "":
+		d.mode = "platform"
+	case e.cfg.VersionVariable != "":
+		d.pinned = !watched || current
+		if current {
+			d.mode = "host"
+			d.digests = fields["manual"] == "1"
+		}
 	}
-	if watched, protocol, _ := e.host(); watched && protocol == 2 && e.cfg.VersionVariable != "" {
-		return "host"
-	}
-	return "off"
+	return d
 }
 
-// pinned reports whether the host can write an exact version to .env.
-// Other installations track the tag for information. Only a platform
-// can deploy without writing an exact version.
-func (e *Engine) pinned() bool {
-	if e.cfg.HookURL != "" || e.cfg.VersionVariable == "" {
-		return false
-	}
-	watched, protocol, _ := e.host()
-	return !watched || protocol == 2
-}
+func (e *Engine) mode() string { return e.deployment().mode }
+
+func (e *Engine) pinned() bool { return e.deployment().pinned }
+
+func (e *Engine) manualSources() bool { return e.deployment().digests }
 
 func (e *Engine) save() error {
 	err := e.state.save(e.path("state.json"))
@@ -152,11 +155,7 @@ func (e *Engine) once(key string, period time.Duration, format string, args ...a
 }
 
 func (e *Engine) projectHint() string {
-	_, _, project := e.host()
-	if project == "" {
-		project = "<project>"
-	}
-	return "meldgrove-updater-" + project
+	return "meldgrove-updater-" + orDefault(e.deployment().project, "<project>")
 }
 
 // start reads the state and what is installed. Called once by Run.

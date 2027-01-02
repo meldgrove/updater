@@ -94,27 +94,27 @@ func publicUpdate(o *offer) *Update {
 
 // Status describes the updater for the app.
 func (e *Engine) Status() Status {
-	mode := e.mode()
+	host := e.deployment()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := Status{
 		Updater:             orDefault(e.cfg.Version, "development"),
-		Mode:                mode,
+		Mode:                host.mode,
 		Channel:             orDefault(e.state.Channel, "stable"),
-		ManualSources:       e.manualSources(),
-		CanInstallAttention: mode == "host" && e.pinned(),
-		AutomaticBlocked:    e.automaticBlocked(),
+		ManualSources:       host.digests,
+		CanInstallAttention: host.mode == "host",
+		AutomaticBlocked:    e.automaticBlocked(host),
 		Available:           publicUpdate(e.available),
 		Attention:           publicUpdate(e.attention),
 		Checking:            e.checking,
 		Error:               optional(e.checkErr),
-		Automatic:           mode != "off" && e.state.Channel != "manual",
+		Automatic:           host.mode != "off" && e.state.Channel != "manual",
 		Window:              nil,
 		Timezone:            e.cfg.TimeZone,
 		APIToken:            e.cfg.APIToken != "",
 		Signature:           optional(e.signature),
 	}
-	s.Channels = channels(mode, s.ManualSources)
+	s.Channels = host.channels()
 	if len(s.Channels) == 0 {
 		s.ChannelLocked = optional("Set up a host or deploy link to enable installations.")
 	}
@@ -249,11 +249,11 @@ func (e *Engine) Handler(ctx context.Context) http.Handler {
 
 // Only digest-capable hosts can follow development builds. A deploy
 // hook follows the configured Stable tag, including for manual requests.
-func channels(mode string, canPin bool) []string {
-	if mode == "off" {
+func (d deployment) channels() []string {
+	switch {
+	case d.mode == "off":
 		return []string{}
-	}
-	if mode == "host" && canPin {
+	case d.digests:
 		return []string{"stable", "unstable", "main", "manual"}
 	}
 	return []string{"stable", "manual"}
@@ -267,7 +267,7 @@ func (e *Engine) setChannel(channel string) error {
 	if e.state.Install != nil {
 		return apiError{http.StatusConflict, "Wait for the current installation to finish."}
 	}
-	if !slices.Contains(channels(e.mode(), e.manualSources()), channel) {
+	if !slices.Contains(e.deployment().channels(), channel) {
 		return apiError{http.StatusConflict, "This installation does not support the selected update mode."}
 	}
 	previous := e.state.Channel

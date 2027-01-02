@@ -912,3 +912,31 @@ func TestFailuresSurviveARolledBackAttempt(t *testing.T) {
 		t.Fatalf("available = %+v", s.Available)
 	}
 }
+
+// What can install follows from the settings and from what the host setup
+// left in the volume: a file of protocol 2 that can pin digests, an older
+// one, or none.
+func TestDeployment(t *testing.T) {
+	const none, old, stableOnly, current = "", "project=app", "protocol=2\nproject=app", "protocol=2\nproject=app\nmanual=1"
+	for _, c := range []struct {
+		hook, variable, watched string
+		want                    deployment
+	}{
+		{"", "APP_VERSION", none, deployment{mode: "off", pinned: true}},
+		{"", "APP_VERSION", old, deployment{mode: "off", watched: true, project: "app"}},
+		{"", "APP_VERSION", stableOnly, deployment{mode: "host", watched: true, project: "app", pinned: true}},
+		{"", "APP_VERSION", current, deployment{mode: "host", watched: true, project: "app", pinned: true, digests: true}},
+		{"", "", none, deployment{mode: "off"}},
+		{"", "", current, deployment{mode: "off", watched: true, project: "app"}},
+		{"http://deploy.example", "APP_VERSION", none, deployment{mode: "platform"}},
+		{"http://deploy.example", "APP_VERSION", current, deployment{mode: "platform", watched: true, project: "app"}},
+	} {
+		h := newHarness(t, map[string]string{"DEPLOY_HOOK_URL": c.hook, "VERSION_VARIABLE": c.variable}, time.Time{})
+		if c.watched != none {
+			h.report("watched", c.watched)
+		}
+		if got := h.engine.deployment(); got != c.want {
+			t.Errorf("hook %q, variable %q, watched %q: %+v, want %+v", c.hook, c.variable, c.watched, got, c.want)
+		}
+	}
+}
