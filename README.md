@@ -367,15 +367,20 @@ To restore a dump, as root in the app's folder:
 
    ```sh
    docker compose run --rm -T --no-deps --entrypoint sh backup-agent -c '
+     url() { printf %s "$DATABASE_URL" | sed -nE "$1"; }
+     password=$(url "s#^[^:]+://[^:/?@]*:([^/?@]*)@.*#\1#p" | sed "s/[\\\\]/&&/g; s/%/\\\\x/g")
+     [ -z "$password" ] || export PGPASSWORD="$(printf %b "$password")"
      pg_restore --clean --if-exists --no-owner --file=/tmp/restore.sql &&
-     psql --dbname="$DATABASE_URL" --single-transaction --set=ON_ERROR_STOP=1 --quiet --output=/dev/null \
+     psql --dbname="$(url "s#^([^:]+://[^:/?@]*):[^/?@]*@#\1@#;p")" --single-transaction --set=ON_ERROR_STOP=1 --quiet --output=/dev/null \
        --command="SET client_min_messages = warning; DROP SCHEMA public CASCADE;
          CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC;" \
        --file=/tmp/restore.sql' < /var/backups/meldgrove-updater/<project>/<dump>
    ```
 
-   It empties the schema `public`, so tables that the newer version added
-   go as well, then restores the dump; all in one transaction. When anything
+   The first lines move the password from the URL to `PGPASSWORD`, so that it
+   shows in no process list; a password in a parameter (`?password=`) stays.
+   Then it empties the schema `public`, so tables that the newer version added
+   go as well, and restores the dump; all in one transaction. When anything
    fails, the database stays as it was. It needs PostgreSQL 15 or newer and
    a `DATABASE_URL` whose user owns the database.
 3. Start the version that wrote the dump, the one in its name:
