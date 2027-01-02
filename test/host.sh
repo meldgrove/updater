@@ -607,7 +607,7 @@ pinned_revision_is 2.0.9-main.1 || fail "rollback started $(pinned_revision)"
 pass "a moved tag cannot replace an approved main build or release candidate, even on rollback"
 
 # Images pulled by digest have no tag.
-has_image() { docker image ls --digests "$app" --format '{{.Tag}} {{.Digest}}' | grep -Fx "<none> $1" > /dev/null; }
+has_image() { docker image ls --all --digests "$app" --format '{{.Tag}} {{.Digest}}' | grep -Fx "<none> $1" > /dev/null; }
 has_image "$candidate_digest" || fail "the image of the failed candidate is not on the server"
 version 2.0.9-main.2
 next_digest=$(registry_digest 2.0.9-main.2)

@@ -567,10 +567,11 @@ if restart "$@"; then
   # While another installation starts its app, the next one cleans up.
   flock --exclusive --nonblock 9 || exit 0
   # Keep this version and the one before; remove older images of the app. A
-  # development build is pulled by digest, so its image has no tag. Docker
-  # keeps an image that a container still uses.
+  # development build is pulled by digest, so its image has no tag, and
+  # Docker's older image store lists it only with --all. Docker keeps an
+  # image that a container still uses.
   case $image in *@*) before_digest=${image##*@} ;; *) before_digest="" ;; esac
-  docker image ls --digests "$repository" --format '{{.Tag}} {{.Digest}}' | while read -r tag old; do
+  docker image ls --all --digests "$repository" --format '{{.Tag}} {{.Digest}}' | while read -r tag old; do
     case $tag in
       "$version" | "$before") ;;
       '<none>')
