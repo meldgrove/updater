@@ -138,18 +138,8 @@ func (s State) pendingAllowed() bool {
 		return false
 	}
 	if i.AutoChannel != "" {
-		if i.Manual || s.Channel != i.AutoChannel {
-			return false
-		}
-		switch i.AutoChannel {
-		case "stable":
-			return !v.IsPrerelease()
-		case "main":
-			return v.Kind == "main" && digestPattern.MatchString(i.Digest)
-		case "unstable":
-			return (v.Kind == "rc" || !v.IsPrerelease()) && digestPattern.MatchString(i.Digest)
-		}
-		return false
+		return !i.Manual && s.Channel == i.AutoChannel && installsAutomatically(i.AutoChannel, v) &&
+			(i.AutoChannel == "stable" || digestPattern.MatchString(i.Digest))
 	}
 	if v.IsPrerelease() {
 		return i.StableOnly && i.Manual && v.Kind != "preview" && digestPattern.MatchString(i.Digest)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,6 +42,26 @@ func TestCompareOrdersPreviewsBeforeTheirRelease(t *testing.T) {
 			if got != want {
 				t.Errorf("Compare(%s, %s) = %d, want %d", ordered[i], ordered[j], got, want)
 			}
+		}
+	}
+}
+
+func TestInstallsAutomatically(t *testing.T) {
+	for channel, want := range map[string]string{
+		"stable":   "1.2.3",
+		"unstable": "1.2.3 1.2.3-rc.1",
+		"main":     "1.2.3-main.1",
+		"manual":   "",
+		"preview":  "",
+	} {
+		var got []string
+		for _, version := range []string{"1.2.3", "1.2.3-rc.1", "1.2.3-main.1", "1.2.3-preview.1"} {
+			if installsAutomatically(channel, mustVersion(t, version)) {
+				got = append(got, version)
+			}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s installs %q, want %q", channel, got, want)
 		}
 	}
 }

@@ -41,6 +41,20 @@ func (v Version) source() string {
 	}
 }
 
+// installsAutomatically tells which versions an update mode installs without
+// a person, when one is scheduled and again when the host takes the request.
+func installsAutomatically(channel string, v Version) bool {
+	switch channel {
+	case "stable":
+		return !v.IsPrerelease()
+	case "unstable":
+		return !v.IsPrerelease() || v.Kind == "rc"
+	case "main":
+		return v.Kind == "main"
+	}
+	return false // manual
+}
+
 // Builds of main use the same numbering as their Preview predecessors.
 // A release candidate sorts after both, and the final release comes last.
 func (v Version) rank() int {

@@ -713,24 +713,11 @@ func (e *Engine) canSchedule(o *offer) bool {
 	if !installed.IsPrerelease() && !stableTag(e.cfg.Tag) {
 		return false
 	}
-	switch e.state.Channel {
-	case "stable":
-		if o.version.IsPrerelease() {
-			return false
-		}
-		if !installed.IsPrerelease() {
-			return true
-		}
-	case "main":
-		if o.version.Kind != "main" {
-			return false
-		}
-	case "unstable":
-		if o.version.IsPrerelease() && o.version.Kind != "rc" {
-			return false
-		}
-	default:
+	if !installsAutomatically(e.state.Channel, *o.version) {
 		return false
+	}
+	if e.state.Channel == "stable" && !installed.IsPrerelease() {
+		return true
 	}
 	return e.manualSources() && o.compatibleDigest != ""
 }
