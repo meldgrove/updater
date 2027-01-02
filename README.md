@@ -518,6 +518,9 @@ the release workflow must have signed it for `meldgrove/backup-agent` or
 `meldgrove/updater`. The server pulls that digest and gives it the tag, and
 both the dump and `docker compose up` use it without pulling the tag again.
 
+- The tag must [name the version](#signatures) of the signed image, and the
+  server never replaces an image with an older version: a signature does not
+  expire, and an older updater may check less.
 - When the check fails or cannot run, the server keeps the image it has, and
   the app update goes on. The journal says why
   (`journalctl -u meldgrove-updater-<project>.service`).
@@ -528,9 +531,8 @@ both the dump and `docker compose up` use it without pulling the tag again.
 
 **Not checked:** an own build under another name, which is pulled as it is; an
 image that is on the server already; an image that you pull by hand
-(`docker compose pull`, `up --pull always`, also in the host setup); an older
-signed release that the tag points to; and anything on a platform such as
-Coolify, which pulls these images itself. Host setups written by updater 0.3.1
+(`docker compose pull`, `up --pull always`, also in the host setup); and
+anything on a platform such as Coolify, which pulls these images itself. Host setups written by updater 0.3.1
 or older do not check these two images: write and run the
 [host setup](#debian-and-similar-systems) again after a later release.
 

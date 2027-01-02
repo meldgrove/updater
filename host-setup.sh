@@ -196,6 +196,12 @@ has_agent() {
   { compose "$@" config --services 2> /dev/null || compose "$@" config --no-interpolate --services 2> /dev/null; } |
     grep -x backup-agent > /dev/null
 }
+# older <version> <version>: whether the first is older than the second. To
+# sort -V, ~ comes before everything: a candidate before its release.
+older() {
+  [ "$1" != "$2" ] &&
+    [ "$(printf '%s\n' "$1" "$2" | tr - '~' | sort -V | head -n 1)" = "$(printf '%s\n' "$1" | tr - '~')" ]
+}
 # Whether an image below was checked. Docker Compose must then start the
 # local image and pull no tag again, also with pull_policy: always.
 checked=false
@@ -203,6 +209,8 @@ checked=false
 # ghcr.io/meldgrove/backup-agent:0.1. The running updater finds the digest
 # behind the tag and checks that the release workflow signed it for the
 # repository; the server pulls that digest and names it with the tag.
+# A signature does not expire: a tag moved back to an older release would
+# bring back its known bugs, so the server never replaces a newer version.
 # Otherwise the server keeps the image it has; fails when it has none, since
 # Docker Compose would then pull the tag unchecked.
 pull_checked() {
@@ -218,6 +226,13 @@ pull_checked() {
       updater verify-image "$1" --repo "$2" 2>&1) && signed=true || signed=false
   fi
   found=$(printf '%s\n' "$answer" | sed -n 's/^signed: .* (\(sha256:[0-9a-f]\{64\}\)) is .*/\1/p' | head -n 1)
+  has=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$1" 2> /dev/null) || has=""
+  offered=$(printf '%s\n' "$answer" | sed -n 's/^signed: .* (sha256:[0-9a-f]\{64\}) is \([0-9][0-9A-Za-z.-]*\), signed by .*/\1/p' | head -n 1)
+  if [ "$signed" = true ] && printf '%s\n' "$has" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-(preview|main|rc)\.[0-9]+)?' &&
+    { [ -z "$offered" ] || older "$offered" "$has"; }; then
+    signed=false
+    answer="Its tag points to ${offered:-an image without version}, which is older than $has on this server."
+  fi
   if [ "$signed" = true ] && [ -n "$found" ]; then
     if answer=$(docker pull --quiet "$source@$found" 2>&1) &&
       case $1 in *@*) ;; *) answer=$(docker tag "$source@$found" "$1" 2>&1) ;; esac; then

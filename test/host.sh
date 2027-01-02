@@ -421,6 +421,7 @@ copy_image() { python3 -I "$source_dir/test/copy_image.py" copy "$1" "$2" "$regi
 copy_image meldgrove/backup-agent 0.1.1 meldgrove/backup-agent
 copy_image meldgrove/backup-agent 0.1.2 meldgrove/backup-agent
 copy_image meldgrove/updater 0.3.0 meldgrove/backup-agent
+copy_image meldgrove/updater 0.3.0 meldgrove/updater
 copy_image meldgrove/updater 0.3.1 meldgrove/updater
 for name in "$signed_agent" "$signed_updater"; do
   printf 'FROM %s\nENV APP_VERSION=unsigned\n' "$image" | docker build --quiet --tag "$name:unsigned" - > /dev/null
@@ -497,6 +498,17 @@ newest_dump_is 0.1.2 || fail "the new signed agent did not write the dump"
 [ "$(service_version updater)" = 0.3.1 ] || fail "the updater runs $(service_version updater), not 0.3.1"
 pass "new signed versions of the backup agent and the updater arrive with the next update"
 
+# Signed for the same repository, but older than what the server has.
+point meldgrove/backup-agent 0.1.1 0.1
+point meldgrove/updater 0.3.0 0.3
+version 2.0.5
+eventually 90 status_has '.last.version == "2.0.5" and .last.result == "installed"' || fail "2.0.5 did not install: $(status)"
+[ "$(service_version backup-agent)" = 0.1.2 ] || fail "the agent went back to $(service_version backup-agent)"
+[ "$(service_version updater)" = 0.3.1 ] || fail "the updater went back to $(service_version updater)"
+eventually 15 journal_has "$pinned_unit.service" "the server keeps the image it has. Its tag points to 0.1.1, which is older than 0.1.2" ||
+  fail "the journal does not say that the agent's tag went back"
+pass "a tag that goes back to an older signed release does not replace the image on the server"
+
 # The compose file names a tag that the server does not have, and that points
 # to an unsigned image; the running containers still have the tag before.
 refused() {
@@ -507,12 +519,12 @@ refused() {
   version "$release"
   eventually 90 status_has ".last.version == \"$release\" and .last.result == \"failed\" and (.last.message | startswith(\"The server has no checked image for the service $service: not signed: $name:new\"))" ||
     fail "$release did not fail: $(status)"
-  env_tag_is 2.0.4 || fail ".env has APP_TAG=$(env_tag) after the refused $service"
+  env_tag_is 2.0.5 || fail ".env has APP_TAG=$(env_tag) after the refused $service"
   [ "$(newest_dump)" = "$dump_before" ] || fail "a dump was written before the refused $service"
   sed -i "s|^    image: $name:new\$|    image: $name:$tag|" compose.yaml
 }
-refused backup-agent "$signed_agent" 0.1 2.0.5
-refused updater "$signed_updater" 0.3 2.0.6
+refused backup-agent "$signed_agent" 0.1 2.0.6
+refused updater "$signed_updater" 0.3 2.0.7
 pass "a new tag in the compose file that points to an unsigned image stops the installation before anything changes"
 # The updater under test again.
 sed -i "s|^    image: $signed_updater:0.3\$|    image: $image|" compose.yaml
@@ -522,8 +534,8 @@ sed -i '/^  backup-agent:/,/^volumes:/{/^volumes:/!d}' compose.yaml
 # The final test supplies a synthetic approved job to the host. Keep
 # scheduled checks from overwriting the fixture between the two writes.
 sed -i 's/CHECK_INTERVAL: 1$/CHECK_INTERVAL: 3600/' compose.yaml
-version 2.0.7
-eventually 90 status_has '.last.version == "2.0.7" and .last.result == "installed"' || fail "2.0.7 did not install: $(status)"
+version 2.0.8
+eventually 90 status_has '.last.version == "2.0.8" and .last.result == "installed"' || fail "2.0.8 did not install: $(status)"
 eventually 15 journal_has "$pinned_unit.service" "no backup-agent service" || fail "the journal does not say that there is no agent"
 pass "an app without the backup agent installs without a dump"
 
@@ -533,7 +545,7 @@ pass "an app without the backup agent installs without a dump"
 # Compose must keep the exact image approved by the operator.
 ask_manual() {
   local id=$1 build=$2 source=$3 approved=$4
-  docker tag "$app:2.0.7" "$app:$build"
+  docker tag "$app:2.0.8" "$app:$build"
   docker push --quiet "$app:$build" > /dev/null
   pinned_compose exec -T updater sh -c 'cat > /trigger/state.json' << EOF
 {"format":2,"image":"$app:$(env_tag)","channel":"stable","install":{"id":"$id","version":"$build","digest":"$approved","manual":true,"published":true,"stableOnly":true,"startedAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}}
@@ -543,27 +555,27 @@ EOF
 }
 awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
 mv compose.next compose.yaml
-version 2.0.8-main.1
-main_digest=$(registry_digest 2.0.8-main.1)
-ask_manual 0a1d 2.0.8-main.1 main "$main_digest"
+version 2.0.9-main.1
+main_digest=$(registry_digest 2.0.9-main.1)
+ask_manual 0a1d 2.0.9-main.1 main "$main_digest"
 eventually 90 status_has '.last.result == "installed" and .installedSource == "main" and .automaticBlocked != null' || fail "main did not install: $(status)"
-env_tag_is "2.0.8-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
-pinned_revision_is 2.0.8-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
-version 2.0.8-rc.1 unhealthy
-candidate_digest=$(registry_digest 2.0.8-rc.1)
-ask_manual 0a1e 2.0.8-rc.1 unstable "$candidate_digest"
-eventually 120 status_has '.last.version == "2.0.8-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
-env_tag_is "2.0.8-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
-pinned_revision_is 2.0.8-main.1 || fail "rollback started $(pinned_revision)"
+env_tag_is "2.0.9-main.1@$main_digest" || fail "the server lost the digest: $(env_tag)"
+pinned_revision_is 2.0.9-main.1 || fail "the app followed a moved tag: $(pinned_revision)"
+version 2.0.9-rc.1 unhealthy
+candidate_digest=$(registry_digest 2.0.9-rc.1)
+ask_manual 0a1e 2.0.9-rc.1 unstable "$candidate_digest"
+eventually 120 status_has '.last.version == "2.0.9-rc.1" and .last.result == "rolled-back"' || fail "the unhealthy candidate did not roll back: $(status)"
+env_tag_is "2.0.9-main.1@$main_digest" || fail "rollback lost the approved digest: $(env_tag)"
+pinned_revision_is 2.0.9-main.1 || fail "rollback started $(pinned_revision)"
 pass "a moved tag cannot replace an approved main build or release candidate, even on rollback"
 
 # Images pulled by digest have no tag.
 has_image() { docker image ls --digests "$app" --format '{{.Tag}} {{.Digest}}' | grep -Fx "<none> $1" > /dev/null; }
 has_image "$candidate_digest" || fail "the image of the failed candidate is not on the server"
-version 2.0.8-main.2
-next_digest=$(registry_digest 2.0.8-main.2)
-ask_manual 0a1f 2.0.8-main.2 main "$next_digest"
-eventually 90 status_has '.last.version == "2.0.8-main.2" and .last.result == "installed"' || fail "the next main build did not install: $(status)"
+version 2.0.9-main.2
+next_digest=$(registry_digest 2.0.9-main.2)
+ask_manual 0a1f 2.0.9-main.2 main "$next_digest"
+eventually 90 status_has '.last.version == "2.0.9-main.2" and .last.result == "installed"' || fail "the next main build did not install: $(status)"
 candidate_gone() { ! has_image "$candidate_digest"; }
 eventually 15 candidate_gone || fail "an older image without a tag was not removed"
 has_image "$next_digest" || fail "the image of the running build was removed"
