@@ -208,8 +208,8 @@ func (s *Signatures) trusted(ctx context.Context) (root.TrustedMaterial, error) 
 // Verify checks an image's bundles: one of them must be SLSA provenance for
 // the digest, signed by the release workflow, for the repository source (a
 // URL such as https://github.com/meldgrove/handbook; empty: any
-// repository).
-func (s *Signatures) Verify(bundles [][]byte, digest, source string) (attestation, error) {
+// repository). It waits for the trusted root no longer than ctx.
+func (s *Signatures) Verify(ctx context.Context, bundles [][]byte, digest, source string) (attestation, error) {
 	if len(bundles) == 0 {
 		return attestation{}, &signatureError{signatureMissing, "its image carries no signature from Meldgrove's release workflow"}
 	}
@@ -218,7 +218,7 @@ func (s *Signatures) Verify(bundles [][]byte, digest, source string) (attestatio
 	if !ok || err != nil || len(sum) != 32 {
 		return attestation{}, fmt.Errorf("%s is no image digest", digest)
 	}
-	trusted, err := s.trusted(context.Background())
+	trusted, err := s.trusted(ctx)
 	if err != nil {
 		return attestation{}, err
 	}
@@ -258,6 +258,9 @@ func (s *Signatures) Verify(bundles [][]byte, digest, source string) (attestatio
 			invalid = errors.New("it has no certificate")
 		default:
 			certificate := result.Signature.Certificate
+			if certificate.SourceRepositoryURI == "" {
+				return attestation{}, &signatureError{signatureInvalid, "its signature names no repository"}
+			}
 			return attestation{Source: certificate.SourceRepositoryURI, Signer: certificate.SubjectAlternativeName}, nil
 		}
 	}
@@ -298,15 +301,7 @@ func (e *Engine) verified(ctx context.Context, digest, source string) (attestati
 	if err != nil {
 		return attestation{}, err
 	}
-	if len(bundles) > 0 {
-		if _, err := e.signatures.trusted(ctx); err != nil {
-			return attestation{}, err
-		}
-	}
-	found, err := e.signatures.Verify(bundles, digest, source)
-	if err == nil && found.Source == "" {
-		err = &signatureError{signatureInvalid, "its signature names no repository"}
-	}
+	found, err := e.signatures.Verify(ctx, bundles, digest, source)
 	if err == nil {
 		e.mu.Lock()
 		e.verdicts[key] = found
@@ -625,7 +620,7 @@ func verifyImage(args []string, getenv func(string) string, out io.Writer) int {
 	if err != nil {
 		return answer("cannot check: %s (%s): %s", image, digest, sentence(err))
 	}
-	found, err := NewSignatures(orDefault(getenv("TRIGGER_DIR"), "/trigger"), getenv("APP_VERSION")).Verify(bundles, digest, source)
+	found, err := NewSignatures(orDefault(getenv("TRIGGER_DIR"), "/trigger"), getenv("APP_VERSION")).Verify(ctx, bundles, digest, source)
 	if err != nil {
 		switch problemOf(err) {
 		case signatureMissing:

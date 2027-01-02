@@ -104,7 +104,7 @@ func TestVerifyRecordedBundles(t *testing.T) {
 		{"an unknown format next to an invalid bundle", [][]byte{brokenSignature, unknownFormat}, handbookDigest, handbookSource, signatureUnchecked, "cannot read"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			found, err := s.Verify(c.bundles, c.digest, c.source)
+			found, err := s.Verify(context.Background(), c.bundles, c.digest, c.source)
 			if c.problem == -1 {
 				if err != nil {
 					t.Fatal(err)
@@ -131,14 +131,33 @@ func TestTrustedRootFailureMeansUnchecked(t *testing.T) {
 	s := NewSignatures(t.TempDir(), "test")
 	s.load = func() (root.TrustedMaterial, error) { return nil, errors.New("no network") }
 	digest := sha256Digest(fixture(t, "handbook-0.2.2.index.json"))
-	_, err := s.Verify([][]byte{fixture(t, "handbook-0.2.2.bundle.json")}, digest, handbookSource)
+	_, err := s.Verify(context.Background(), [][]byte{fixture(t, "handbook-0.2.2.bundle.json")}, digest, handbookSource)
 	if problemOf(err) != signatureUnchecked || !strings.Contains(err.Error(), "no network") {
 		t.Fatalf("err = %v", err)
 	}
 	// Read again at the next check.
 	s.load = recordedRoot(t)
-	if _, err := s.Verify([][]byte{fixture(t, "handbook-0.2.2.bundle.json")}, digest, handbookSource); err != nil {
+	if _, err := s.Verify(context.Background(), [][]byte{fixture(t, "handbook-0.2.2.bundle.json")}, digest, handbookSource); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVerifyWaitsNoLongerThanItsCaller(t *testing.T) {
+	s := NewSignatures(t.TempDir(), "test")
+	stuck := make(chan struct{})
+	defer close(stuck)
+	s.load = func() (root.TrustedMaterial, error) {
+		select {
+		case <-stuck:
+		case <-time.After(time.Second):
+		}
+		return nil, errors.New("stuck")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := s.Verify(ctx, [][]byte{fixture(t, "handbook-0.2.2.bundle.json")}, handbookDigest(t, "0.2.2"), handbookSource)
+	if problemOf(err) != signatureUnchecked || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
