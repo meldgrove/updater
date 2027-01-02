@@ -350,13 +350,7 @@ func (e *Engine) check(ctx context.Context) {
 	}
 	e.checkErr = ""
 	if o := e.preferredOffer(); o != nil && o.Failed == nil && e.mode() != "off" && e.canSchedule(o) {
-		at := e.readyAt(o)
-		if now := e.now(); at.Before(now) {
-			at = now
-		}
-		if e.cfg.Window != nil {
-			at = e.cfg.Window.NextOpen(at.In(e.cfg.Location))
-		}
+		_, at := e.schedule(o, e.now())
 		at = at.UTC()
 		o.InstallsAt = &at
 	}
@@ -551,20 +545,31 @@ func limitNotes(notes []string) ([]string, int) {
 	return unique, len(unique)
 }
 
+// schedule tells when an offer may install on its own: once its cooldown is
+// over and the window is open, now at the earliest. The app shows this time,
+// and the installation follows it.
+//
 // The cooldown starts at the release date or the first registry check
 // that saw the release. A moving tag always uses the first sighting.
 // Called with the engine locked.
-func (e *Engine) readyAt(o *offer) time.Time {
-	if e.state.Channel != "stable" {
-		return e.now()
+func (e *Engine) schedule(o *offer, now time.Time) (cooled, installs time.Time) {
+	cooled = now
+	if e.state.Channel == "stable" {
+		if at := e.cooledAt(o); at.After(now) {
+			cooled = at
+		}
 	}
+	return cooled, e.cfg.Window.NextOpen(cooled.In(e.cfg.Location))
+}
+
+func (e *Engine) cooledAt(o *offer) time.Time {
 	key := o.Version
 	if o.digest != "" {
 		key = o.digest
 	}
 	seen := time.Unix(e.state.Seen[key], 0)
 	if e.state.Seen[key] == 0 {
-		seen = e.now()
+		seen = e.now() // not seen by a check yet: later than the caller's now
 	}
 	out := seen
 	if o.released != nil && e.pinned() {
@@ -800,15 +805,8 @@ func (e *Engine) dueVersion(ctx context.Context) *offer {
 			o = e.describe(ctx, v, *installed, all)
 		}
 		e.mu.Lock()
-		cooled := e.readyAt(o)
+		cooled, ready := e.schedule(o, now)
 		e.mu.Unlock()
-		ready := cooled
-		if e.cfg.Window != nil {
-			if ready.Before(now) {
-				ready = now
-			}
-			ready = e.cfg.Window.NextOpen(ready.In(e.cfg.Location))
-		}
 		if ready.After(now) {
 			// Wake for the earliest candidate that becomes due.
 			e.mu.Lock()

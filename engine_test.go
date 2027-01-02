@@ -482,6 +482,45 @@ func TestWindowDefersAutomaticInstalls(t *testing.T) {
 	}
 }
 
+// The cooldown ends in the evening, the window opens at night: the app shows
+// that time, and the release installs then, not a minute before.
+func TestTheShownTimeIsWhenItInstalls(t *testing.T) {
+	h := newHarness(t, map[string]string{"COOLDOWN": "1d", "WINDOW": "02:00-05:00", "TZ": "Europe/Berlin"}, time.Date(2026, 11, 18, 20, 0, 0, 0, time.UTC))
+	h.registry.set("0.2.0", "0.2.1")
+	h.watch(2)
+	h.engine.start()
+	h.cycle()
+	at := h.status().Available.InstallsAt
+	if at == nil || !at.Equal(time.Date(2026, 11, 20, 1, 0, 0, 0, time.UTC)) {
+		t.Fatalf("installsAt = %v, want 02:00 in Berlin after the cooldown", at)
+	}
+	for _, clock := range []time.Time{time.Date(2026, 11, 19, 21, 0, 0, 0, time.UTC), at.Add(-time.Minute)} {
+		h.clock = clock
+		h.cycle()
+		if h.request() != nil {
+			t.Fatalf("installed at %v", clock)
+		}
+	}
+	h.clock = *at
+	h.cycle()
+	if v := h.request()["version"]; v != "0.2.1" {
+		t.Fatalf("request at the time shown = %v", h.request())
+	}
+}
+
+// A release that no check has seen yet, such as right after the host setup
+// changed, waits for the next check, also without a cooldown.
+func TestAnUnseenReleaseWaitsForACheck(t *testing.T) {
+	h := newHarness(t, nil, time.Time{})
+	h.watch(2)
+	h.engine.start()
+	h.engine.now = func() time.Time { h.clock = h.clock.Add(time.Millisecond); return h.clock }
+	now := h.engine.now()
+	if _, installs := h.engine.schedule(&offer{Update: Update{Version: "0.2.1"}}, now); !installs.After(now) {
+		t.Fatal("an unseen release may install at once")
+	}
+}
+
 func TestRejectsPreviewChannel(t *testing.T) {
 	h := newHarness(t, nil, time.Time{})
 	h.registry.set("0.2.0", "0.2.1-preview.4")
