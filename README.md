@@ -370,19 +370,24 @@ To restore a dump, as root in the app's folder:
      url() { printf %s "$DATABASE_URL" | sed -nE "$1"; }
      password=$(url "s#^[^:]+://[^:/?@]*:([^/?@]*)@.*#\1#p" | sed "s/[\\\\]/&&/g; s/%/\\\\x/g")
      [ -z "$password" ] || export PGPASSWORD="$(printf %b "$password")"
-     pg_restore --clean --if-exists --no-owner --file=/tmp/restore.sql &&
+     sql=$(mktemp) && trap "rm -f $sql" EXIT
+     pg_restore --clean --if-exists --no-owner --file="$sql" &&
      psql --dbname="$(url "s#^([^:]+://[^:/?@]*):[^/?@]*@#\1@#;p")" --single-transaction --set=ON_ERROR_STOP=1 --quiet --output=/dev/null \
        --command="SET client_min_messages = warning; DROP SCHEMA public CASCADE;
          CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC;" \
-       --file=/tmp/restore.sql' < /var/backups/meldgrove-updater/<project>/<dump>
+       --file="$sql"' < /var/backups/meldgrove-updater/<project>/<dump>
    ```
 
    The first lines move the password from the URL to `PGPASSWORD`, so that it
-   shows in no process list; a password in a parameter (`?password=`) stays.
-   Then it empties the schema `public`, so tables that the newer version added
-   go as well, and restores the dump; all in one transaction. When anything
-   fails, the database stays as it was. It needs PostgreSQL 15 or newer and
-   a `DATABASE_URL` whose user owns the database.
+   shows in no process list. A password in a parameter (`?password=`) or with
+   an unencoded `?` stays; then use step 2 of the agent's
+   [Restore](https://github.com/meldgrove/backup-agent#restore), which asks
+   for it. The command empties the schema `public`, so tables that the newer
+   version added go as well, and restores the dump; all in one transaction.
+   When anything fails, the database stays as it was. It needs PostgreSQL 17
+   or newer, a `DATABASE_URL` whose user owns the database, and room in the
+   container's `/tmp` for the dump as SQL. For PostgreSQL 15 and 16, restore
+   it as that same step describes.
 3. Start the version that wrote the dump, the one in its name:
    `docker compose up -d`. After a rollback, `.env` names it already;
    otherwise set the version variable in `.env` back to it first, or the
