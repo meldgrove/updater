@@ -19,5 +19,7 @@ ARG APP_VERSION=""
 ENV APP_VERSION=${APP_VERSION}
 # The API the app calls; only on the Compose network, never published.
 EXPOSE 8080
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s CMD ["/usr/local/bin/updater", "healthcheck"]
+# The API answers within milliseconds: docker compose up --wait should not
+# wait seconds for the first look (Docker Engine 25; older ones ignore it).
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --start-interval=500ms CMD ["/usr/local/bin/updater", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/updater"]
