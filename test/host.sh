@@ -361,15 +361,24 @@ ask() {
 EOF
   pinned_compose exec -T updater sh -c "printf 'protocol=2\nid=%s\nversion=%s\ndigest=%s\n' '$1' '$2' '$3' > /trigger/.request && mv /trigger/.request /trigger/deploy"
 }
+# point <repository> <from> <tag>: move a tag on the registry only.
+point() {
+  local type
+  type=$(curl --silent --fail --output manifest.json --write-out '%{content_type}' \
+    --header "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
+    "http://$registry/v2/$1/manifests/$2")
+  curl --silent --fail --output /dev/null --request PUT --header "Content-Type: $type" --data-binary @manifest.json \
+    "http://$registry/v2/$1/manifests/$3"
+}
 journal_count() { as_root journalctl --unit "$pinned_unit.service" --no-pager | grep -c "$1" || true; }
 newest_dump() { as_root find "$backups" -name '*.dump' -printf '%T@ %p\n' | sort -n | tail -n 1; }
 dump_before=$(newest_dump)
 ask 0a1b 2.0.0 sha256:0000000000000000000000000000000000000000000000000000000000000000
-eventually 90 journal_has "$pinned_unit.service" "failed: 2.0.0 (The image $app:2.0.0 on the registry is not the one whose signature the updater checked" ||
-  fail "a request for another digest did not fail"
+eventually 90 journal_has "$pinned_unit.service" "failed: 2.0.0 (Could not download $app:2.0.0" ||
+  fail "a request for a digest that the registry does not have did not fail"
 env_tag_is 2.0.0 || fail ".env has APP_TAG=$(env_tag) after the refused digest"
-[ "$(newest_dump)" = "$dump_before" ] || fail "the database was dumped before the digest was checked"
-pass "a request whose digest the pulled image does not have fails before the dump and before .env changes"
+[ "$(newest_dump)" = "$dump_before" ] || fail "the database was dumped before the image was there"
+pass "a request for an image that the registry does not have fails before the dump and before .env changes"
 digest=$(registry_digest 2.0.0)
 installs=$(journal_count "installed: 2.0.0")
 installed_again() { [ "$(journal_count "installed: 2.0.0")" -gt "$installs" ]; }
@@ -377,8 +386,10 @@ installed_again() { [ "$(journal_count "installed: 2.0.0")" -gt "$installs" ]; }
 # also for services with pull_policy: always.
 awk -v image="    image: $app:" 'index($0, image) == 1 { print; print "    pull_policy: always"; next } { print }' compose.yaml > compose.next
 mv compose.next compose.yaml
-# Nanoseconds: the refused request above pulled the tag, maybe in this very
-# second, and docker events counts whole seconds otherwise.
+# The tag moves after the updater checked the image.
+checked_image=$(docker image inspect --format '{{.Id}}' "$app:2.0.0")
+point app 1.0.4 2.0.0
+# Nanoseconds: docker events counts whole seconds otherwise.
 sed -i 's/CHECK_INTERVAL: 3600$/CHECK_INTERVAL: 1/' compose.yaml
 since=$(date +%s.%N)
 ask 0a1c 2.0.0 "$digest"
@@ -386,9 +397,12 @@ eventually 120 installed_again || fail "a request with the image's digest did no
 journal_has "$pinned_unit.service" "$app:2.0.0 is $digest, the image whose signature the updater checked" || fail "the journal does not name the checked digest"
 [ "$(newest_dump)" != "$dump_before" ] || fail "no dump before the installation with a digest"
 pulls=$(docker events --since "$since" --until "$(date +%s.%N)" --filter type=image --filter event=pull --format '{{.Actor.ID}}' | grep -cx "$app:2.0.0" || true)
-[ "$pulls" = 1 ] || fail "the tag $app:2.0.0 was pulled $pulls times during the installation, not once"
+[ "$pulls" = 0 ] || fail "the tag $app:2.0.0 was pulled $pulls times during the installation"
+pinned_revision_is 2.0.0 || fail "the app followed the moved tag: $(pinned_revision)"
+[ "$(docker image inspect --format '{{.Id}}' "$app:2.0.0")" = "$checked_image" ] || fail "the moved tag replaced the image on the server"
 sed -i '/^    pull_policy: always$/d' compose.yaml
-pass "a request with the pulled image's digest installs that image, without pulling the tag again; one without a digest installs as before (above)"
+point app "$digest" 2.0.0
+pass "a request with a digest installs that image although its tag moved, and never pulls the tag; one without a digest installs as before (above)"
 
 printf 'TEST_DUMP=fail\n' >> .env
 version 2.0.1
@@ -407,6 +421,9 @@ pinned_compose exec -T updater updater install 2.0.1 > /dev/null || fail "the ma
 eventually 90 status_has '.last.version == "2.0.1" and .last.result == "installed"' || fail "2.0.1 did not install: $(status)"
 eventually 15 journal_has "$pinned_unit.service" "UPDATE_BACKUP=off: no database backup" || fail "the journal does not say why there is no dump"
 pass "UPDATE_BACKUP=off installs without a dump"
+# 2.0.0 was pulled by its digest: a rollback would need it under its tag.
+sleep 2
+[ "$(docker image inspect --format '{{.Id}}' "$app:2.0.0" 2> /dev/null)" = "$checked_image" ] || fail "the image of the version before was removed"
 
 sed -i '/^TEST_DUMP=/d; /^UPDATE_BACKUP=/d' .env
 
@@ -427,15 +444,6 @@ for name in "$signed_agent" "$signed_updater"; do
   printf 'FROM %s\nENV APP_VERSION=unsigned\n' "$image" | docker build --quiet --tag "$name:unsigned" - > /dev/null
   docker push --quiet "$name:unsigned" > /dev/null
 done
-# point <repository> <from> <tag>: move a tag on the registry only.
-point() {
-  local type
-  type=$(curl --silent --fail --output manifest.json --write-out '%{content_type}' \
-    --header "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
-    "http://$registry/v2/$1/manifests/$2")
-  curl --silent --fail --output /dev/null --request PUT --header "Content-Type: $type" --data-binary @manifest.json \
-    "http://$registry/v2/$1/manifests/$3"
-}
 # service_version <service>: the version that the image of its container names.
 service_version() {
   docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$(pinned_compose ps --all --quiet "$1")" 2> /dev/null |

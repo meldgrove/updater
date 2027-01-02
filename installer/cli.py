@@ -22,7 +22,7 @@ else:
 APPS = ("hub", "crm", "event", "helpdesk", "iam", "backup")
 ENV = Path(".env")
 # Review the host script before trusting another version to run as root.
-HOST_SETUP = "87366ff9128bf143aac8ffa60e6c533b7779dee0676890ef2b4798047c9d03f9"
+HOST_SETUP = "0179c88b4660f50de451c754406426cc6d82e9207ee3a39edc0bdae13dbdf2a7"
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:rc|main)\.[1-9][0-9]*@sha256:[a-f0-9]{64})?"
 
 

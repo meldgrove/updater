@@ -310,7 +310,7 @@ touches the updater's volume: it takes the request and reports back with
    has the `backup-agent` service, both only
    [when they are signed](#the-backup-agent-and-the-updater-itself)); when the
    request names the image whose [signature](#signatures) the updater checked,
-   the pulled image must be that one, or nothing changes;
+   the server pulls exactly that one;
 3. dumps the database ([Before each installation](#before-each-installation));
 4. saves `.env` and writes the version to `VERSION_VARIABLE`;
 5. runs `docker compose up --detach --wait`: migrations first, then the app,
@@ -490,13 +490,13 @@ the TUF repository does not answer, the cache serves while it is valid
 `tuf-repo-cdn.sigstore.dev` besides the registry.
 
 **On a server,** the request names the digest whose signature was checked
-(`digest=sha256:…`), and the deploy script installs only that image: when
-the pulled image is another one, the installation fails with "its tag moved
-after the check" before it dumps the database or changes `.env`; Docker
-Compose then starts the image it checked without pulling the tag again, also
-for a service with `pull_policy: always`. Servers
-get this when their host setup is written again from updater 0.2.5 or later
-(as root in the app's folder):
+(`digest=sha256:…`), and the deploy script pulls that digest, never the tag:
+a tag that moves after the check changes nothing. When the registry no longer
+has that image, the installation fails before it dumps the database or
+changes `.env`. Docker Compose then starts the image without pulling its tag,
+also for a service with `pull_policy: always`. Host setups written by updater
+0.2.5 to 0.3.2 pull the tag and refuse another image. Write the host setup
+again after an update of the updater (as root in the app's folder):
 
 ```sh
 docker compose run --rm -T --pull always updater host-setup > updater-setup.sh

@@ -110,7 +110,7 @@ cat > "$deploy.new" << 'EOF'
 # the version to the variable VERSION_VARIABLE (from the updater's
 # environment) in the env file, and docker compose up --wait. When the
 # request names a digest (the image whose signature the updater checked),
-# the pulled image must be that one, or nothing changes. The images of the
+# exactly that image is pulled, wherever its tag points now. The images of the
 # backup agent and of the updater itself follow moving tags: what the
 # registry has there runs only when Meldgrove's release workflow signed it;
 # otherwise the server keeps the image it has. When the app does not start,
@@ -363,12 +363,13 @@ case ${name##*/} in *:*) repository=${name%:*} before=${name##*:} ;; *) reposito
 # Compose resolves a tag with an attached digest by digest alone. Retain
 # the exact version for the updater and the digest for future deployments.
 pin=$version
-pull=$repository:$version
-if [ -n "$manual" ]; then
-  pin=$version@$digest
-  pull=$repository@$digest
-fi
+[ -z "$manual" ] || pin=$version@$digest
 target=$repository:$pin
+# The image whose signature the updater checked, by its digest: its tag may
+# have moved since. Pulling the tag would also leave an unchecked image under
+# it on the server, which another project of the same app could start.
+pull=$repository:$version
+[ -z "$digest" ] || pull=$repository@$digest
 
 # The env file to change: the last one that sets the variable (Compose reads
 # them in order), else the first, else .env.
@@ -445,12 +446,10 @@ if ! docker pull --quiet "$pull" > "$log" 2>&1; then
   finish failed "Could not download $target: $(last_error "$log")"
   exit 1
 fi
-# The tag may have moved since the updater checked the image's signature:
-# then the pulled image is another one, and nothing changes.
 if [ -n "$digest" ]; then
-  pulled=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$pull" 2> /dev/null | sed -n 's/^.*@//p')
-  if ! printf '%s\n' "$pulled" | grep -Fx "$digest" > /dev/null; then
-    finish failed "The image $target on the registry is not the one whose signature the updater checked ($digest): its tag moved after the check. Nothing was changed. Ask the maintainers."
+  # Docker Compose starts a Stable release by its tag.
+  if [ -z "$manual" ] && ! docker tag "$pull" "$target" > "$log" 2>&1; then
+    finish failed "Could not name the image $target: $(last_error "$log")"
     exit 1
   fi
   echo "$target is $digest, the image whose signature the updater checked."
