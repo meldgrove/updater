@@ -587,3 +587,31 @@ func TestReferrersFailuresStopTheCheck(t *testing.T) {
 		server.Close()
 	}
 }
+
+// A signature covers the image, not its tag: an older signed release under
+// the tag of a newer series must not pass verify-image.
+func TestATagNamesTheSignedVersion(t *testing.T) {
+	for _, c := range []struct {
+		tag, version string
+		want         bool
+	}{
+		{"0.3.2", "0.3.2", true},
+		{"0.3.2", "0.3.1", false},
+		{"0.3.3-rc.1", "0.3.3-rc.1", true},
+		{"0.3", "0.3.2", true},
+		{"0.3", "0.2.4", false},
+		{"0.3", "0.30.1", false},
+		{"0.3", "0.3.3-rc.1", false},
+		{"0.3", "0.3.3-main.4", false},
+		{"0.3", "", false},
+		{"1", "1.4.0", true},
+		{"1", "0.9.0", false},
+		{"latest", "0.3.2", true},
+		{"latest", "0.3.3-rc.1", false},
+		{"edge", "0.3.3-main.4", true},
+	} {
+		if got := tagNames(c.tag, c.version); got != c.want {
+			t.Errorf("tagNames(%q, %q) = %v", c.tag, c.version, got)
+		}
+	}
+}

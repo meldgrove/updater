@@ -351,6 +351,16 @@ answer=$(verify "$signed:0.2.4" --repo meldgrove/backup) && fail "verify-image p
 [[ $answer == "not valid: $signed:0.2.4 ($digest): its signature is not from Meldgrove's release workflow for meldgrove/backup "* ]] || fail "verify-image said: $answer"
 answer=$(verify "$signed:0.2.5") && fail "verify-image passed an own build"
 [[ $answer == "not signed: $signed:0.2.5 "* ]] || fail "verify-image said: $answer"
+# The tag of a series that points to the signed image of an older one: that
+# updater may check less than this one.
+type=application/vnd.oci.image.index.v1+json
+for tag in 0.2 0.3; do
+  curl --silent --fail --header "Accept: $type" "http://$registry/v2/meldgrove/updater/manifests/0.2.4" |
+    curl --silent --fail --request PUT --header "Content-Type: $type" --data-binary @- "http://$registry/v2/meldgrove/updater/manifests/$tag"
+done
+verify "$signed:0.2" --repo meldgrove/updater > /dev/null || fail "verify-image refused 0.2.4 under the tag 0.2"
+answer=$(verify "$signed:0.3" --repo meldgrove/updater) && fail "verify-image passed 0.2.4 under the tag 0.3"
+[[ $answer == "not valid: $signed:0.3 ($digest) is the signed image of 0.2.4, not of 0.3." ]] || fail "verify-image said: $answer"
 code=0
 verify "$signed:0.2.5" --nonsense > /dev/null 2>&1 || code=$?
 [ "$code" = 2 ] || fail "verify-image answered $code to an unknown option"

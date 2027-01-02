@@ -570,8 +570,9 @@ docker run --rm ghcr.io/meldgrove/updater:0.3 verify-image ghcr.io/meldgrove/han
 
 `IMAGE@sha256:…` checks a digest; without `--repo`, the line names the
 repository. A tag that is a version must point to the signed image of that
-version. `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` sign in to a private
-registry.
+version, and the tag of a series (`0.3`) or `latest` to a final release that
+it reaches: `0.3` pointing to the signed image of `0.2.4` is not valid.
+`REGISTRY_USERNAME` and `REGISTRY_PASSWORD` sign in to a private registry.
 
 ## Your own build
 

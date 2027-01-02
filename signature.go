@@ -566,12 +566,28 @@ func (e *Engine) unsignedAllowed(version string) bool {
 	return true
 }
 
+// tagNames tells whether an image of version may stand under tag. The
+// signature covers the image, not its tag: whoever can write tags could
+// point 0.3 to the signed image of 0.2.4, which checks no signatures. A tag
+// that is a version names only that one; a series (0.3) or latest only final
+// releases that it reaches. Any other tag says nothing about the version.
+func tagNames(tag, version string) bool {
+	if _, exact := ParseVersion(tag); exact {
+		return version == tag
+	}
+	if !stableTag(tag) {
+		return true
+	}
+	v, ok := ParseVersion(version)
+	return ok && !v.IsPrerelease() && reachedBy(tag, v)
+}
+
 // verifyImage serves updater verify-image IMAGE[:TAG|@DIGEST] [--repo
 // OWNER/NAME]: the check of an update, for one image, with one line as the
 // answer. With --repo, the image must be built from that repository;
-// without, the answer names the repository. A tag that is a version must
-// point to the signed image of that version. Exit 0: signed; 1: not
-// signed, not valid, or the check could not run; 2: usage.
+// without, the answer names the repository. The tag must name the version
+// of the signed image (tagNames). Exit 0: signed; 1: not signed, not valid,
+// or the check could not run; 2: usage.
 func verifyImage(args []string, getenv func(string) string, out io.Writer) int {
 	var image, repo string
 	for i := 0; i < len(args); i++ {
@@ -635,7 +651,7 @@ func verifyImage(args []string, getenv func(string) string, out io.Writer) int {
 	if err != nil {
 		return answer("cannot check: %s (%s): %s", image, digest, sentence(err))
 	}
-	if _, isVersion := ParseVersion(cfg.Tag); !pinned && isVersion && info.Version != cfg.Tag {
+	if !pinned && !tagNames(cfg.Tag, info.Version) {
 		return answer("not valid: %s (%s) is the signed image of %s, not of %s.", image, digest, orDefault(info.Version, "no version"), cfg.Tag)
 	}
 	fmt.Fprintf(out, "signed: %s (%s) is %s, signed by Meldgrove's release workflow for %s (%s).\n",
